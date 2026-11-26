@@ -1,0 +1,125 @@
+From 9a34cf084214569afc38b620ae9e664cb1cdf337 Mon Sep 17 00:00:00 2001
+From: Juwan-Hwang <180104975+Juwan-Hwang@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:56:59 +0800
+Subject: [PATCH] ggml: allocator and backend changes (buffer return fix,
+ galloc fix)
+
+---
+ ggml/include/ggml-alloc.h   |  1 +
+ ggml/include/ggml-backend.h |  3 +++
+ ggml/src/CMakeLists.txt     |  4 ++--
+ ggml/src/ggml-alloc.c       | 35 +++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-backend.cpp   |  5 +++++
+ 5 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 81cce2e2a..f6af5848c 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -48,6 +48,7 @@ typedef struct ggml_gallocr * ggml_gallocr_t;
+ GGML_API ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft);
+ GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs);
+ GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
++GGML_API void           ggml_gallocr_release_buffers(ggml_gallocr_t galloc); // free buffer memory, allocator stays usable
+ 
+ // pre-allocate buffers from a measure graph - does not allocate or modify the graph
+ // call with a worst-case graph to avoid buffer reallocations
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index afb86338a..c1dbbd509 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -353,6 +353,9 @@ extern "C" {
+     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
+     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
+ 
++    // free the compute buffer memory held by the scheduler's graph allocator; the allocator stays usable
++    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
++
+     // Initialize backend buffers from a measure graph
+     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
+     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index eee1a460d..2e196595e 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -115,9 +115,9 @@ message(STATUS "GGML_SYSTEM_ARCH: ${GGML_SYSTEM_ARCH}")
+ if (NOT MSVC)
+     if (GGML_STATIC)
+         if (UNIX AND NOT APPLE)
+-            set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.so")
++            # set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.so")  # disabled by build_llama_sm87_wsl.sh
+         endif()
+-        add_link_options(-static)
++        # add_link_options(-static)  # disabled by build_llama_sm87_wsl.sh
+         if (MINGW)
+             add_link_options(-static-libgcc -static-libstdc++)
+         endif()
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 65d2bea27..37f58aa48 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -576,6 +576,31 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
+     free(galloc);
+ }
+ 
++// frees all backend buffer memory but keeps the allocator usable: the next
++// reserve/alloc re-creates the buffers (NULL buffer slots are already handled
++// in ggml_gallocr_reserve_n_impl)
++void ggml_gallocr_release_buffers(ggml_gallocr_t galloc) {
++    if (galloc == NULL) {
++        return;
++    }
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        if (galloc->buffers == NULL) {
++            break;
++        }
++        bool freed = false;
++        for (int j = 0; j < i; j++) {
++            if (galloc->buffers[j] == galloc->buffers[i]) {
++                freed = true;
++                break;
++            }
++        }
++        if (!freed && galloc->buffers[i] != NULL) {
++            ggml_vbuffer_free(galloc->buffers[i]);
++        }
++        galloc->buffers[i] = NULL;
++    }
++}
++
+ typedef struct ggml_gallocr * ggml_gallocr_t;
+ 
+ static struct hash_node * ggml_gallocr_hash_get(ggml_gallocr_t galloc, struct ggml_tensor * t) {
+@@ -1063,6 +1088,16 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
+         }
+     }
+ 
++    // buffers released by ggml_gallocr_release_buffers: a reserve is required to
++    // re-create them before the stored assignments can be used. return false so
++    // that the caller (ggml_backend_sched_alloc_splits) takes its reserve path
++    // instead of dereferencing a NULL buffer below
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        if (galloc->buffers[i] == NULL) {
++            return false;
++        }
++    }
++
+     // reset buffers
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         if (galloc->buffers[i] != NULL) {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index d598ca3d8..962efca2e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2416,6 +2416,11 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+     sched->is_alloc = false;
+ }
+ 
++void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
++    GGML_ASSERT(sched);
++    ggml_gallocr_release_buffers(sched->galloc);
++}
++
+ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
+     GGML_ASSERT(sched);
+     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);

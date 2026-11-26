@@ -1,0 +1,1654 @@
+From 68ed07a01917b0da81c4b466647557eff9cd1ff3 Mon Sep 17 00:00:00 2001
+From: Juwan-Hwang <180104975+Juwan-Hwang@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:56:59 +0800
+Subject: [PATCH] ggml-cuda: q4mma/q6mma integer tensor-core kernels for Q4_K
+ and Q6_K MoE and dense weights
+
+---
+ ggml/src/ggml-cuda/gated-delta-net-mma.cu |   7 +-
+ ggml/src/ggml-cuda/getrows.cu             |   2 +
+ ggml/src/ggml-cuda/mmq-few.cu             |   2 +
+ ggml/src/ggml-cuda/mmq-load-tiles.cuh     | 158 ++++-
+ ggml/src/ggml-cuda/mmq.cu                 |   4 +-
+ ggml/src/ggml-cuda/q4mma-gemm2.cuh        | 145 ++++
+ ggml/src/ggml-cuda/q4mma.cu               | 818 ++++++++++++++++++++++
+ ggml/src/ggml-cuda/q4mma.cuh              |  22 +
+ ggml/src/ggml-cuda/q6mma.cuh              | 297 ++++++++
+ tests/test-backend-ops.cpp                |  24 +
+ 10 files changed, 1469 insertions(+), 10 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/q4mma-gemm2.cuh
+ create mode 100644 ggml/src/ggml-cuda/q4mma.cu
+ create mode 100644 ggml/src/ggml-cuda/q4mma.cuh
+ create mode 100644 ggml/src/ggml-cuda/q6mma.cuh
+
+diff --git a/ggml/src/ggml-cuda/gated-delta-net-mma.cu b/ggml/src/ggml-cuda/gated-delta-net-mma.cu
+index 427a33474..ea3f1e8d1 100644
+--- a/ggml/src/ggml-cuda/gated-delta-net-mma.cu
++++ b/ggml/src/ggml-cuda/gated-delta-net-mma.cu
+@@ -466,9 +466,14 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
+     return gdn_path::ar;
+ #else
+     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
++    // Orin (sm_87) is benchmarked for this schedule: pp512 GDN 2364 -> 861 us/call, e2e +9.0%.
++    // Numerics: the kernel's BF16 MMA tiles give a stationary error floor vs the FP32 AR path
++    // (Round 8: no compounding with sequence length; same numerics upstream ships on desktop).
++    // Cost on Ornith-35B: PPL +1.7% at pp512 shapes. GGML_CUDA_NO_GDN_MMA_ORIN=1 restores AR.
++    const bool orin_ok = info.cc == GGML_CUDA_CC_ORIN && getenv("GGML_CUDA_NO_GDN_MMA_ORIN") == nullptr;
+     if (!ampere_mma_available(info.cc) ||
+         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
+-         info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
++         info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10 && !orin_ok)) {
+         return gdn_path::ar;
+     }
+     // Value splitting pays off when whole heads leave at least half the SMs idle.
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index 09b7f02b8..dd1652eb4 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -1,4 +1,5 @@
+ #include "getrows.cuh"
++#include "q4mma.cuh"
+ #include "dequantize.cuh"
+ #include "convert.cuh"
+ 
+@@ -442,6 +443,7 @@ void get_rows_cuda(
+ }
+ 
+ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_ASSERT(!ggml_cuda_q4mma_is_repacked(dst->src[0]) && "q4mma: GET_ROWS on a repacked weight");
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index bc7cbc6e5..7eb0904d7 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1,4 +1,5 @@
+ #include "mmq-few.cuh"
++#include "q4mma.cuh"
+ #include "cp-async.cuh"
+ #include "mma.cuh"
+ #include "mmvq.cuh"
+@@ -800,6 +801,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+     GGML_TENSOR_BINARY_OP_LOCALS;
+ 
+     GGML_ASSERT(src1->type == GGML_TYPE_F32);
++    if (ggml_cuda_q4mma_dispatch(ctx, src0, src1, ids, dst, nullptr)) { return; }
+     GGML_ASSERT( dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
+     GGML_ASSERT(nb10 == sizeof(float));
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+index 9a5a6a405..83804c4a0 100644
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -743,6 +743,46 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
+            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
+ }
+ 
++// R19 (q4mma blob, docs/10): a dense q4_K weight repacked by q4mma into its tile-local layout reaches mmq with bit 0 of
++// its data pointer set. Per 16-row tile (at the same bytes as its 16 q4_K rows): qs [K/64][32 lanes][16 B] -- lane
++// (g, t), word w, byte i holds k = 64 kc + 32 (w >> 1) + 16 (w & 1) + 4 t + i, low nibble row g, high nibble row g + 8 --
++// then hdr [K/256][16 rows][16 B] = the q4_K dm + scales verbatim. Same weights, same values: only addresses differ.
++template <bool has_fusion> static __device__ __forceinline__ const char * q4mma_blob_tile(
++        const char * x, const char * x_gate, const int kbx, const int i, const int stride, int & gg, int & kb) {
++    const char * src = x;
++    int row = i;
++    if constexpr (has_fusion) {
++        constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
++        src = (i / R) % 2 == 0 ? x : x_gate;
++        row = (i / (2*R))*R + i % R;
++    }
++    src = (const char *) ((uintptr_t) src & ~(uintptr_t) 7);
++    const int b  = kbx + row*stride;     // block index in the plain q4_K view
++    const int r  = b / stride;
++    kb = b - r*stride;
++    gg = r & 15;
++    return src + (size_t) (r >> 4) * stride * 2304;
++}
++template <bool has_fusion> static __device__ __forceinline__ void q4mma_blob_qs(
++        const char * x, const char * x_gate, const int kbx, const int i, const int stride, const int txi, int & qlo, int & qhi) {
++    int gg, kb;
++    const char * tb = q4mma_blob_tile<has_fusion>(x, x_gate, kbx, i, stride, gg, kb);
++    const int c = txi / 8, j = txi % 8;
++    const int * p = (const int *) (tb + ((size_t) (kb*4 + c)*32 + (gg & 7)*4 + (j & 3))*16 + (j >> 2)*4);
++    const int sh = (gg & 8) ? 4 : 0;
++    qlo = (p[0] >> sh) & 0x0F0F0F0F;
++    qhi = (p[2] >> sh) & 0x0F0F0F0F;
++}
++template <bool has_fusion> static __device__ __forceinline__ const block_q4_K * q4mma_blob_hdr(
++        const char * x, const char * x_gate, const int kbx, const int i, const int stride) {
++    int gg, kb;
++    const char * tb = q4mma_blob_tile<has_fusion>(x, x_gate, kbx, i, stride, gg, kb);
++    return (const block_q4_K *) (tb + (size_t) stride*2048 + (size_t) (kb*16 + gg)*16);
++}
++
++#ifndef ORIN_MMQ_BLOB_CH
++#define ORIN_MMQ_BLOB_CH 4
++#endif
+ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K(
+         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+@@ -763,6 +803,97 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
+     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_K);
+     constexpr int nrows = warp_size / threads_per_row;
+     const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
++    const bool blob = ((uintptr_t) x) & 1; // R19 q4mma blob layout
++
++#if defined(TURING_MMA_AVAILABLE) && !defined(AMD_MFMA_AVAILABLE) && !defined(AMD_WMMA_AVAILABLE)
++    if constexpr (warp_size == 32) {
++        if (blob) {
++            // R19b: one warp per row pair (g, g + 8) of a 16-row tile: 32 lanes x 8 B = the pair's 256 B of one super-block,
++            // fully coalesced (4 x 64 B), each lane stores 2 txi x 2 rows. Tile row base and k-block are computed once.
++            // has_fusion (R19c): tile rows alternate 8 up / 8 gate rows; a source pair (g, g + 8) lands at tile rows
++            // 32*tile + g + 8*src and + 16.
++            const char * xb = (const char *) ((uintptr_t) x & ~(uintptr_t) 7);
++            const char * gb = has_fusion ? (const char *) ((uintptr_t) x_gate & ~(uintptr_t) 7) : xb;
++            const int r0 = kbx0 / stride, kb = kbx0 - r0*stride;   // r0 % 16 == 0 (mmq row tiles are multiples of 16)
++            const int tstride = stride * 2304;   // bytes per 16-row tile (< 2^31 for any K this loader sees)
++            const size_t tb0 = (size_t) (r0 >> 4) * tstride;
++            xb += tb0; if constexpr (has_fusion) { gb += tb0; } // 32-bit offsets from here (register pressure, R19h)
++            const int L = threadIdx.x, c = L >> 3, t = (L >> 1) & 3, h = L & 1;
++            // two phases with __ldg: the untagged base pointer loses __restrict__, so plain loads interleaved with the smem
++            // stores were serialized (one DRAM latency per pair, R19b: 1.45x slower than stock mmq)
++            constexpr int NP = (I/2 + nwarps - 1) / nwarps;
++            // R19h: qs in chunks of CH pairs (load CH, then store CH): the full NP-deep batch pushed mul_mat_q<q4_K> from
++            // 219 to 255 registers + 32 B spill stack (cuobjdump -res-usage), costing prefill 6-13 % per dense GEMM
++            constexpr int CH = ORIN_MMQ_BLOB_CH < NP ? ORIN_MMQ_BLOB_CH : NP;
++#pragma unroll
++            for (int k0 = 0; k0 < NP; k0 += CH) {
++                uint2 v[CH];
++#pragma unroll
++                for (int kk = 0; kk < CH; ++kk) {
++                    const int p = (k0 + kk)*nwarps + threadIdx.y;
++                    int tile, g; const char * sb;
++                    if constexpr (has_fusion) {
++                        const int src = p / (I/4), q = p % (I/4);
++                        tile = q >> 3; g = q & 7; sb = src ? gb : xb;
++                    } else {
++                        tile = p >> 3; g = p & 7; sb = xb;
++                        if (fallback) { tile = min(tile, i_max >> 4); }
++                    }
++                    if (I/2 % nwarps != 0 && p >= I/2) { tile = 0; g = 0; }
++                    v[kk] = __ldg((const uint2 *) (sb + (tile*tstride + ((kb*4 + c)*32 + g*4 + t)*16 + h*8)));
++                }
++#pragma unroll
++                for (int kk = 0; kk < CH; ++kk) {
++                    const int p = (k0 + kk)*nwarps + threadIdx.y;
++                    if (I/2 % nwarps != 0 && p >= I/2) { break; }
++                    int ilo, ihi;
++                    if constexpr (has_fusion) {
++                        const int src = p / (I/4), q = p % (I/4);
++                        ilo = 32*(q >> 3) + (q & 7) + 8*src; ihi = ilo + 16;
++                    } else {
++                        ilo = (p >> 3)*16 + (p & 7); ihi = ilo + 8;
++                    }
++                    // lanes with c >= 2 store their second word first: each store instruction then hits 32 distinct banks
++                    const bool sw = c >= 2;
++                    const int w0 = sw ? v[kk].y : v[kk].x, w1 = sw ? v[kk].x : v[kk].y, o0 = sw ? 4 : 0, o1 = sw ? 0 : 4;
++                    int * q = x_qs + 16*c + t + 8*h;
++                    q[ilo*sram_stride + o0] = (w0 >> 0) & 0x0F0F0F0F; q[ilo*sram_stride + o1] = (w1 >> 0) & 0x0F0F0F0F;
++                    q[ihi*sram_stride + o0] = (w0 >> 4) & 0x0F0F0F0F; q[ihi*sram_stride + o1] = (w1 >> 4) & 0x0F0F0F0F;
++                }
++            }
++            constexpr int rows_per_warp = warp_size / 2;
++            constexpr int NH = (I + nwarps*rows_per_warp - 1) / (nwarps*rows_per_warp);
++            uint4 hv[NH];
++#pragma unroll
++            for (int k = 0; k < NH; ++k) {
++                const int i = (k*nwarps*rows_per_warp + threadIdx.y*rows_per_warp + threadIdx.x/2) % I;
++                int u; const char * sb;
++                if constexpr (has_fusion) {
++                    u = (i >> 4)*8 + (i & 7); sb = ((i >> 3) & 1) ? gb : xb;
++                } else {
++                    u = fallback ? min(i, i_max) : i; sb = xb;
++                }
++                hv[k] = __ldg((const uint4 *) (sb + ((u >> 4)*tstride + stride*2048 + (kb*16 + (u & 15))*16)));
++            }
++#pragma unroll
++            for (int k = 0; k < NH; ++k) {
++                const int i = (k*nwarps*rows_per_warp + threadIdx.y*rows_per_warp + threadIdx.x/2) % I;
++                const int * scales = ((const int *) &hv[k]) + 1;
++                const int ksc = threadIdx.x % 2;
++                const int sc32 = unpack_scales_q45_K(scales, ksc + 0);
++                const int  m32 = unpack_scales_q45_K(scales, ksc + 2);
++                const uint8_t * sc8 = (const uint8_t *) &sc32;
++                const uint8_t *  m8 = (const uint8_t *)  &m32;
++                const half2 dm = (*(const half2 *) &hv[k]) * make_half2(1.0f, -1.0f);
++#pragma unroll
++                for (int l = 0; l < int(sizeof(int)); ++l) {
++                    x_dm[i*sram_stride + sizeof(int)*ksc + l] = dm*make_half2(sc8[l], m8[l]);
++                }
++            }
++            return;
++        }
++    }
++#endif
+ 
+ #pragma unroll
+     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+@@ -772,14 +903,21 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
+             i = min(i, i_max);
+         }
+ 
+-        const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+-        const int qs0 = get_int_b4(bxi->qs, txi);
++        int qlo, qhi;
++        if (blob) {
++            q4mma_blob_qs<has_fusion>(x, x_gate, kbx0, i, stride, txi, qlo, qhi);
++        } else {
++            const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
++            const int qs0 = get_int_b4(bxi->qs, txi);
++            qlo = (qs0 >> 0) & 0x0F0F0F0F;
++            qhi = (qs0 >> 4) & 0x0F0F0F0F;
++        }
+ 
+ #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+-        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
+-        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
++        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = qlo;
++        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 8] = qhi;
+ #else
+-        x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = qs0;
++        x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = qlo | (qhi << 4);
+ #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+     }
+ 
+@@ -801,7 +939,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
+                 i = min(i, i_max);
+             }
+ 
+-            const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
++            const block_q4_K * bxi = blob ? q4mma_blob_hdr<has_fusion>(x, x_gate, kbx0, i, stride) :
++                ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+ 
+             const int * scales = (const int *) bxi->scales;
+             const int ksc = threadIdx.x % 2;
+@@ -829,7 +968,8 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
+             i = min(i, i_max);
+         }
+ 
+-        const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
++        const block_q4_K * bxi = blob ? q4mma_blob_hdr<has_fusion>(x, x_gate, kbx0, i, stride) :
++            ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+ 
+         x_dm[i] = bxi->dm;
+     }
+@@ -842,7 +982,9 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
+             i = min(i, i_max);
+         }
+ 
+-        const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride) + (threadIdx.x % (MMQ_TILE_NE_K/8)) / (QI4_K/8);
++        const int dkb = (threadIdx.x % (MMQ_TILE_NE_K/8)) / (QI4_K/8);
++        const block_q4_K * bxi = blob ? q4mma_blob_hdr<has_fusion>(x, x_gate, kbx0 + dkb, i, stride) :
++            ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride) + dkb;
+ 
+         const int * scales = (const int *) bxi->scales;
+ 
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index c9bcbc2aa..a9d3cf16c 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,4 +1,5 @@
+ #include "common.cuh"
++#include "q4mma.cuh"
+ #include "mmq.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
+@@ -165,6 +166,7 @@ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
++    if (ggml_cuda_q4mma_dispatch(ctx, src0, src1, ids, dst, fusion)) { return; }
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+ 
+@@ -221,7 +223,7 @@ void ggml_cuda_mul_mat_q(
+             if (size_alloc > size_data) {
+                 GGML_ASSERT(ggml_is_contiguously_allocated(t));
+                 GGML_ASSERT(!t->view_src);
+-                CUDA_CHECK(cudaMemsetAsync((char *) t->data + size_data, 0, size_alloc - size_data, stream));
++                CUDA_CHECK(cudaMemsetAsync((char *) ((uintptr_t) t->data & ~(uintptr_t) 7) + size_data, 0, size_alloc - size_data, stream)); // R19: untag
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/q4mma-gemm2.cuh b/ggml/src/ggml-cuda/q4mma-gemm2.cuh
+new file mode 100644
+index 000000000..1836a62a2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q4mma-gemm2.cuh
+@@ -0,0 +1,145 @@
++#pragma once
++// Round 14: q4mma_gemm2 -- barrier-free weight streaming for the grouped q4mma GEMM.
++// The X tile (TP tokens x whole K, int8 lane-permuted + per-64 float4 scales) is staged ONCE per token tile;
++// after that each warp streams RPW consecutive 16-row tiles x all super-blocks back to back with a one-item
++// register prefetch and no __syncthreads (Round 11 lesson: warp-autonomous streaming beats block phases).
++// Same math, same operand order per output as q4mma_gemm (results are bit-identical).
++// Needs q4mma_mma / q4mma_hdr / q4mma_cp16 (defined in q4mma.cu or the lab before including this).
++#define Q4MMA2_PAD 64
++static inline size_t q4mma2_smem(int NT, int K) { return (size_t) NT * 8 * (K + Q4MMA2_PAD) + (size_t) NT * 8 * (K / 64) * 16; }
++
++template <int NT, bool GLU, int WARPS, int RPW>
++__global__ void __launch_bounds__(WARPS * 32) q4mma_gemm2(
++        const uint8_t * __restrict__ W0, const uint8_t * __restrict__ W1, size_t eb,
++        const int8_t * __restrict__ Xq, const float4 * __restrict__ Xds,
++        const int * __restrict__ eoff, const int * __restrict__ xrow, const int * __restrict__ dsto,
++        float * __restrict__ dst, int N, int K) {
++    constexpr int TP = NT * 8;
++    extern __shared__ __align__(16) uint8_t q4mma2_sm[];
++    const int XS = K + Q4MMA2_PAD;
++    int8_t * sx = (int8_t *) q4mma2_sm;
++    const int nkc = K / 64, nsb = K / 256;
++    float4 * sd = (float4 *) (q4mma2_sm + (size_t) TP * XS);
++    const int e = blockIdx.y; const int s0 = eoff[e]; const int ne = eoff[e + 1] - s0;
++    if (ne == 0) return;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int rt0 = (blockIdx.x * WARPS + warp) * RPW;
++    const int nrt = max(0, min(RPW, N / 16 - rt0));
++    const int nit = nrt * nsb;
++    const uint4 * qb0 = (const uint4 *) (W0 + e * eb) + lane;
++    const uint4 * hb0 = (const uint4 *) (W0 + e * eb + (size_t) N * K / 2);
++    const uint4 * qb1 = GLU ? (const uint4 *) (W1 + e * eb) + lane : nullptr;
++    const uint4 * hb1 = GLU ? (const uint4 *) (W1 + e * eb + (size_t) N * K / 2) : nullptr;
++
++    for (int nb = blockIdx.z * TP; nb < ne; nb += gridDim.z * TP) {
++        const int np = min(TP, ne - nb);
++        __syncthreads(); // previous token tile fully consumed
++        const int c16 = K / 16;
++        for (int c = threadIdx.x; c < TP * c16; c += WARPS * 32) {
++            const int tk = c / c16, o = c - tk * c16; const bool v = tk < np;
++            const int xr = xrow[s0 + nb + (v ? tk : 0)];
++            q4mma_cp16(sx + (size_t) tk * XS + o * 16, Xq + (size_t) xr * K + o * 16, v);
++        }
++        for (int c = threadIdx.x; c < TP * nkc; c += WARPS * 32) {
++            const int tk = c / nkc, o = c - tk * nkc; const bool v = tk < np;
++            const int xr = xrow[s0 + nb + (v ? tk : 0)];
++            q4mma_cp16(sd + c, Xds + (size_t) xr * nkc + o, v);
++        }
++        asm volatile("cp.async.commit_group;\n");
++        // first weight item of this warp is fetched while X lands
++        uint4 w0[4], w1[4], hg0, hh0, hg1, hh1;
++        if (nit > 0) {
++            const uint4 * q0 = qb0 + (size_t) rt0 * nkc * 32; const uint4 * h0 = hb0 + (size_t) rt0 * nsb * 16;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) { w0[s] = __ldg(q0 + s * 32); if (GLU) w1[s] = __ldg(qb1 + (size_t) rt0 * nkc * 32 + s * 32); }
++            hg0 = __ldg(h0 + g); hh0 = __ldg(h0 + g + 8);
++            if (GLU) { const uint4 * h1 = hb1 + (size_t) rt0 * nsb * 16; hg1 = __ldg(h1 + g); hh1 = __ldg(h1 + g + 8); }
++        }
++        asm volatile("cp.async.wait_group 0;\n");
++        __syncthreads();
++        float a0[NT][4], a1[NT][4];
++#pragma unroll
++        for (int n = 0; n < NT; ++n)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) { a0[n][i] = 0.f; a1[n][i] = 0.f; }
++        int rt = rt0, sb = 0;
++        for (int it = 0; it < nit; ++it) {
++            // prefetch next item (rt, sb) -> (rtn, sbn)
++            int sbn = sb + 1, rtn = rt; if (sbn == nsb) { sbn = 0; rtn = rt + 1; }
++            if (it + 1 >= nit) { sbn = sb; rtn = rt; }
++            uint4 nw0[4], nw1[4], nhg0, nhh0, nhg1, nhh1;
++            {
++                const uint4 * q0 = qb0 + ((size_t) rtn * nkc + sbn * 4) * 32; const uint4 * h0 = hb0 + ((size_t) rtn * nsb + sbn) * 16;
++#pragma unroll
++                for (int s = 0; s < 4; ++s) nw0[s] = __ldg(q0 + s * 32);
++                nhg0 = __ldg(h0 + g); nhh0 = __ldg(h0 + g + 8);
++                if (GLU) {
++                    const uint4 * q1 = qb1 + ((size_t) rtn * nkc + sbn * 4) * 32; const uint4 * h1 = hb1 + ((size_t) rtn * nsb + sbn) * 16;
++#pragma unroll
++                    for (int s = 0; s < 4; ++s) nw1[s] = __ldg(q1 + s * 32);
++                    nhg1 = __ldg(h1 + g); nhh1 = __ldg(h1 + g + 8);
++                }
++            }
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                float dwg[2], mwg[2], dwh[2], mwh[2], dwg1[2], mwg1[2], dwh1[2], mwh1[2];
++#pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    q4mma_hdr(hg0, 2 * s + j, dwg[j], mwg[j]); q4mma_hdr(hh0, 2 * s + j, dwh[j], mwh[j]);
++                    if (GLU) { q4mma_hdr(hg1, 2 * s + j, dwg1[j], mwg1[j]); q4mma_hdr(hh1, 2 * s + j, dwh1[j], mwh1[j]); }
++                }
++                const uint32_t * wa = (const uint32_t *) &w0[s];
++                const uint32_t * wb = (const uint32_t *) &w1[s];
++                const int kc = sb * 4 + s;
++#pragma unroll
++                for (int n = 0; n < NT; ++n) {
++                    if (n * 8 >= np) break;
++                    const uint4 xv = *(const uint4 *) (sx + (size_t) (n * 8 + g) * XS + kc * 64 + 16 * t);
++                    const float4 dc0 = sd[(n * 8 + 2 * t) * nkc + kc], dc1 = sd[(n * 8 + 2 * t + 1) * nkc + kc];
++#pragma unroll
++                    for (int j = 0; j < 2; ++j) {
++                        const uint32_t b0 = j ? xv.z : xv.x, b1 = j ? xv.w : xv.y;
++                        const float da0 = j ? dc0.z : dc0.x, sa0 = j ? dc0.w : dc0.y;
++                        const float da1 = j ? dc1.z : dc1.x, sa1 = j ? dc1.w : dc1.y;
++                        int c[4] = {0, 0, 0, 0};
++                        const uint32_t x0 = wa[2 * j], x1 = wa[2 * j + 1];
++                        q4mma_mma(c, x0 & 0x0F0F0F0F, (x0 >> 4) & 0x0F0F0F0F, x1 & 0x0F0F0F0F, (x1 >> 4) & 0x0F0F0F0F, b0, b1);
++                        a0[n][0] += dwg[j] * da0 * c[0] - mwg[j] * sa0;
++                        a0[n][1] += dwg[j] * da1 * c[1] - mwg[j] * sa1;
++                        a0[n][2] += dwh[j] * da0 * c[2] - mwh[j] * sa0;
++                        a0[n][3] += dwh[j] * da1 * c[3] - mwh[j] * sa1;
++                        if (GLU) {
++                            int d[4] = {0, 0, 0, 0};
++                            const uint32_t y0 = wb[2 * j], y1 = wb[2 * j + 1];
++                            q4mma_mma(d, y0 & 0x0F0F0F0F, (y0 >> 4) & 0x0F0F0F0F, y1 & 0x0F0F0F0F, (y1 >> 4) & 0x0F0F0F0F, b0, b1);
++                            a1[n][0] += dwg1[j] * da0 * d[0] - mwg1[j] * sa0;
++                            a1[n][1] += dwg1[j] * da1 * d[1] - mwg1[j] * sa1;
++                            a1[n][2] += dwh1[j] * da0 * d[2] - mwh1[j] * sa0;
++                            a1[n][3] += dwh1[j] * da1 * d[3] - mwh1[j] * sa1;
++                        }
++                    }
++                }
++            }
++            if (sb == nsb - 1) { // row tile done: store, reset
++#pragma unroll
++                for (int n = 0; n < NT; ++n) {
++                    const int tc = nb + n * 8 + 2 * t; const int r0 = rt * 16 + g;
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const int tk = tc + (i & 1); const int r = r0 + (i >> 1) * 8;
++                        if (tk < ne && tk < nb + np) {
++                            float v = a0[n][i];
++                            if (GLU) v = v / (1.f + __expf(-v)) * a1[n][i];
++                            dst[(size_t) dsto[s0 + tk] + r] = v;
++                        }
++                        a0[n][i] = 0.f; a1[n][i] = 0.f;
++                    }
++                }
++            }
++#pragma unroll
++            for (int s = 0; s < 4; ++s) { w0[s] = nw0[s]; if (GLU) w1[s] = nw1[s]; }
++            hg0 = nhg0; hh0 = nhh0; if (GLU) { hg1 = nhg1; hh1 = nhh1; }
++            rt = rtn; sb = sbn;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-cuda/q4mma.cu b/ggml/src/ggml-cuda/q4mma.cu
+new file mode 100644
+index 000000000..a65662897
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q4mma.cu
+@@ -0,0 +1,818 @@
++// q4mma: see q4mma.cuh and kernels/q4mma-lab/q4mma-lab.cu (lab + reference check).
++#include "q4mma.cuh"
++#include "mmvq.cuh"
++// R19: stock mmq entry, used for multi-token dense blob weights (tagged pointer)
++void ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
++        ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
++#include <map>
++#include <mutex>
++#include <atomic>
++#include <algorithm>
++
++static std::mutex g_q4mma_mtx;
++static std::map<uintptr_t, size_t> g_q4mma_packed; // data ptr -> nbytes
++static std::atomic<uint64_t> g_q4mma_epoch{0};
++uint64_t ggml_cuda_q4mma_epoch() { return g_q4mma_epoch.load(); }
++
++static bool q4mma_enabled() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_Q4MMA"); return e ? atoi(e) : 1; }();
++    return v != 0;
++}
++
++bool ggml_cuda_q4mma_is_repacked(const ggml_tensor * t) {
++    std::lock_guard<std::mutex> lk(g_q4mma_mtx);
++    if (g_q4mma_packed.empty()) return false;
++    auto it = g_q4mma_packed.find((uintptr_t) t->data);
++    return it != g_q4mma_packed.end() && it->second == ggml_nbytes(t);
++}
++
++void ggml_cuda_q4mma_invalidate(const void * ptr, size_t size) {
++    std::lock_guard<std::mutex> lk(g_q4mma_mtx);
++    if (g_q4mma_packed.empty()) return;
++    const uintptr_t a = (uintptr_t) ptr, b = a + size;
++    for (auto it = g_q4mma_packed.begin(); it != g_q4mma_packed.end();) {
++        if (it->first < b && a < it->first + it->second) { it = g_q4mma_packed.erase(it); g_q4mma_epoch++; } else ++it;
++    }
++}
++
++// ---------------- repack (device, per expert, in place via a scratch copy) ----------------
++__device__ __forceinline__ int q4k_nib_d(const uint8_t * blk, int i) {
++    const uint8_t * qs = blk + 16; const int c = i >> 6, l = i & 63;
++    return l < 32 ? (qs[32 * c + l] & 15) : (qs[32 * c + l - 32] >> 4);
++}
++// expert layout after repack: qs [N/16][K/64][32 lanes][16 B] at 0, hdr [N/16][K/256][16 rows][16 B] at N*K/2
++// R19 blob layout (dense, ne[2] == 1): each 16-row tile is self-contained and occupies exactly the bytes of its 16 q4_K rows:
++// tile rt at rt * nsb * 2304: qs [K/64][32 lanes][16 B], then hdr [K/256][16 rows][16 B]. Row-tile pointer arithmetic of
++// stock kernels (mmq row offsets) stays valid, so mmq can read it with a remapped loader (mmq-load-tiles.cuh).
++__global__ void q4mma_repack_qs(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, int N, int K, bool blob) {
++    const int nkc = K / 64, nsb = K / 256;
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x; // (rt, kc, lane)
++    if (idx >= (N / 16) * nkc * 32) return;
++    const int lane = idx & 31, kc = (idx >> 5) % nkc, rt = (idx >> 5) / nkc;
++    const int g = lane >> 2, t = lane & 3;
++    uint32_t o[4];
++#pragma unroll
++    for (int w = 0; w < 4; ++w) {
++        uint32_t v = 0;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int k = kc * 64 + (w >> 1) * 32 + (w & 1) * 16 + 4 * t + i;
++            const uint8_t * bg = src + ((size_t) (rt * 16 + g) * nsb + k / 256) * 144;
++            const uint8_t * bh = src + ((size_t) (rt * 16 + g + 8) * nsb + k / 256) * 144;
++            v |= (uint32_t) (q4k_nib_d(bg, k % 256) | (q4k_nib_d(bh, k % 256) << 4)) << (8 * i);
++        }
++        o[w] = v;
++    }
++    const size_t off = blob ? (size_t) rt * nsb * 2304 + (size_t) (kc * 32 + lane) * 16 : (size_t) idx * 16;
++    *(uint4 *) (dst + off) = make_uint4(o[0], o[1], o[2], o[3]);
++}
++__global__ void q4mma_repack_hdr(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, int N, int K, bool blob) {
++    const int nsb = K / 256;
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x; // (rt, sb, r)
++    if (idx >= N * nsb) return;
++    const int r = idx & 15, sb = (idx >> 4) % nsb, rt = (idx >> 4) / nsb;
++    const size_t off = blob ? (size_t) rt * nsb * 2304 + (size_t) nsb * 2048 + (size_t) (sb * 16 + r) * 16 : (size_t) N * K / 2 + (size_t) idx * 16;
++    *(uint4 *) (dst + off) = *(const uint4 *) (src + ((size_t) (rt * 16 + r) * nsb + sb) * 144);
++}
++
++static bool q6mma_enabled() { // R15: q6_K routed experts (GGML_CUDA_Q6MMA=0 disables)
++    static const int v = [] { const char * e = getenv("GGML_CUDA_Q6MMA"); return e ? atoi(e) : 1; }();
++    return v != 0;
++}
++static bool q4mma_eligible(const ggml_tensor * t, bool allow_q6 = false) {
++    const bool q6 = t->type == GGML_TYPE_Q6_K && allow_q6 && q6mma_enabled();
++    if ((t->type != GGML_TYPE_Q4_K && !q6) || !ggml_is_contiguous(t) || t->ne[3] != 1) return false;
++    if (t->ne[0] % 256 != 0 || t->ne[1] % 16 != 0) return false;
++    if (q6 && t->ne[0] > 4864) return false; // q6mma_gemm2 needs an 8-token X tile in <= 48 KB smem
++    // weights only (repack is in place); GGML_CUDA_Q4MMA=2 also takes other buffers (test-backend-ops)
++    static const bool any_buf = [] { const char * e = getenv("GGML_CUDA_Q4MMA"); return e && atoi(e) == 2; }();
++    if (!t->buffer || (!any_buf && ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) return false;
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
++}
++
++static void q6mma_repack_expert(const uint8_t * src, uint8_t * dst, int N, int K, cudaStream_t st); // after q6mma.cuh
++// make sure t is repacked; false if it is not and cannot be now (e.g. during stream capture)
++static bool q4mma_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
++    if (ggml_cuda_q4mma_is_repacked(t)) return true;
++    cudaStream_t st = ctx.stream();
++    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++    CUDA_CHECK(cudaStreamIsCapturing(st, &cs));
++    if (cs != cudaStreamCaptureStatusNone) return false;
++    const int N = t->ne[1], K = t->ne[0]; const size_t eb = t->nb[2];
++    ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), eb);
++    for (int64_t e = 0; e < t->ne[2]; ++e) {
++        uint8_t * p = (uint8_t *) t->data + e * eb;
++        CUDA_CHECK(cudaMemcpyAsync(tmp.get(), p, eb, cudaMemcpyDeviceToDevice, st));
++        const int nq = (N / 16) * (K / 64) * 32, nh = N * (K / 256);
++        if (t->type == GGML_TYPE_Q6_K) {
++            q6mma_repack_expert(tmp.get(), p, N, K, st);
++        } else {
++            const bool blob = t->ne[2] == 1; // R19: dense tensors use the tile-local blob layout
++            q4mma_repack_qs<<<(nq + 255) / 256, 256, 0, st>>>(tmp.get(), p, N, K, blob);
++            q4mma_repack_hdr<<<(nh + 255) / 256, 256, 0, st>>>(tmp.get(), p, N, K, blob);
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaStreamSynchronize(st));
++    std::lock_guard<std::mutex> lk(g_q4mma_mtx);
++    g_q4mma_packed[(uintptr_t) t->data] = ggml_nbytes(t);
++    g_q4mma_epoch++;
++    return true;
++}
++
++// ---------------- routing: per-expert slot lists ----------------
++// slot order: grouped by expert. xrow[slot]: activation row (token if bcast, else slot), dsto[slot]: dst float offset
++// srco[slot]: src1 float offset (only used for non-bcast quantize, indexed by slot)
++__global__ void q4mma_route(const int32_t * __restrict__ ids, int ids_s1, int n_used, int T, int E,
++        int s11, int s12, int d1, int d2, bool bcast,
++        int * __restrict__ eoff, int * __restrict__ xrow, int * __restrict__ srco, int * __restrict__ dsto) {
++    extern __shared__ int sm[]; // cnt[E], cur[E]
++    int * cnt = sm; int * cur = sm + E;
++    for (int e = threadIdx.x; e < E; e += blockDim.x) cnt[e] = 0;
++    __syncthreads();
++    for (int i = threadIdx.x; i < T * n_used; i += blockDim.x) {
++        const int j = i / n_used, k = i % n_used;
++        atomicAdd(&cnt[ids ? ids[j * ids_s1 + k] : 0], 1);
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) { int acc = 0; for (int e = 0; e < E; ++e) { eoff[e] = acc; cur[e] = acc; acc += cnt[e]; } eoff[E] = acc; }
++    __syncthreads();
++    for (int i = threadIdx.x; i < T * n_used; i += blockDim.x) {
++        const int j = i / n_used, k = i % n_used;
++        const int s = atomicAdd(&cur[ids ? ids[j * ids_s1 + k] : 0], 1);
++        xrow[s] = bcast ? j : s;
++        srco[s] = j * s12 + (bcast ? 0 : k * s11);
++        dsto[s] = j * d2 + k * d1;
++    }
++}
++
++// ---------------- activation quantize (q8_1-like per 32, lane-permuted per 64-chunk) ----------------
++// row r reads src1 + (bcast ? r*s12 : srco[r])
++__global__ void q4mma_quant(const float * __restrict__ X, const int * __restrict__ srco, int s12, bool bcast,
++        int8_t * __restrict__ Xq, float4 * __restrict__ Xds, int K) {
++    const int r = blockIdx.y;
++    const int kc = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; if (kc * 64 >= K) return;
++    const int lane = threadIdx.x & 31;
++    const float * x = X + (bcast ? (size_t) r * s12 : (size_t) srco[r]);
++    const float2 v = *(const float2 *) (x + kc * 64 + 2 * lane);
++    float amax = fmaxf(fabsf(v.x), fabsf(v.y)); float sum = v.x + v.y;
++#pragma unroll
++    for (int o = 8; o > 0; o >>= 1) { amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o)); sum += __shfl_xor_sync(0xffffffff, sum, o); }
++    const float d = amax / 127.f; const float id = d > 0 ? 1.f / d : 0.f;
++    const int q0 = __float2int_rn(v.x * id), q1 = __float2int_rn(v.y * id);
++        // min term pairs with the QUANTIZED x (as quantize_mmq_q8_1): s = d * sum(q)
++        { int qsum = q0 + q1;
++          for (int o = 8; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffff, qsum, o);
++          sum = d * (float) qsum; }
++    int8_t * o = Xq + (size_t) r * K + kc * 64;
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int k = 2 * lane + h; const int sb = k >> 5, rr = k & 31, hi = rr >> 4, t = (rr & 15) >> 2, i = rr & 3;
++        o[16 * t + 4 * (2 * sb + hi) + i] = (int8_t) (h ? q1 : q0);
++    }
++    // q8_1 semantics (as quantize_q8_1): second value = sum of the unquantized x of the 32-block
++    float * ds = (float *) (Xds + (size_t) r * (K / 64) + kc);
++    if (lane == 0)  { ds[0] = d; ds[1] = sum; }
++    if (lane == 16) { ds[2] = d; ds[3] = sum; }
++}
++
++__device__ __forceinline__ void q4mma_mma(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++__device__ __forceinline__ void q4mma_hdr(const uint4 h, int j, float & dw, float & mw) {
++    const uint8_t * q = (const uint8_t *) &h.y;
++    const half2 dd = *(const half2 *) &h.x;
++    int sc, m;
++    if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
++    else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
++    dw = __low2float(dd) * sc; mw = __high2float(dd) * m;
++}
++__device__ __forceinline__ void q4mma_cp16(void * smem, const void * g, bool v) {
++    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(g), "r"(v ? 16 : 0));
++}
++
++#define Q4MMA_XS 272
++// grid (ceil(N/16/WARPS), E). W0 = silu'd (gate) when GLU, W1 = up.
++template <int NT, bool GLU, int WARPS>
++__global__ void __launch_bounds__(WARPS * 32) q4mma_gemm(
++        const uint8_t * __restrict__ W0, const uint8_t * __restrict__ W1, size_t eb,
++        const int8_t * __restrict__ Xq, const float4 * __restrict__ Xds,
++        const int * __restrict__ eoff, const int * __restrict__ xrow, const int * __restrict__ dsto,
++        float * __restrict__ dst, int N, int K, const bool blob) {
++    constexpr int TP = NT * 8;
++    __shared__ __align__(16) int8_t sx[2][TP][Q4MMA_XS];
++    __shared__ __align__(16) float4 sd[2][TP][4];
++    const int e = blockIdx.y; const int s0 = eoff[e]; const int ne = eoff[e + 1] - s0;
++    if (ne == 0) return;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int rt = blockIdx.x * WARPS + warp; const bool act = rt * 16 < N;
++    const int nkc = K / 64, nsb = K / 256;
++    const int rtc = act ? rt : 0;
++    // R19: dense weights (E == 1) use the tile-local blob layout
++    const size_t qoff = blob ? (size_t) rtc * nsb * 2304 : (size_t) e * eb + (size_t) rtc * nkc * 512;
++    const size_t hoff = blob ? (size_t) rtc * nsb * 2304 + (size_t) nsb * 2048 : (size_t) e * eb + (size_t) N * K / 2 + (size_t) rtc * nsb * 256;
++    const uint4 * q0 = (const uint4 *) (W0 + qoff) + lane;
++    const uint4 * h0 = (const uint4 *) (W0 + hoff);
++    const uint4 * q1 = GLU ? (const uint4 *) (W1 + qoff) + lane : nullptr;
++    const uint4 * h1 = GLU ? (const uint4 *) (W1 + hoff) : nullptr;
++
++    for (int nb = blockIdx.z * TP; nb < ne; nb += gridDim.z * TP) {
++        const int np = min(TP, ne - nb);
++        auto stage = [&](int buf, int sb) {
++            for (int c = threadIdx.x; c < TP * 16; c += WARPS * 32) {
++                const int tk = c >> 4, o = c & 15; const bool v = tk < np;
++                const int xr = xrow[s0 + nb + (v ? tk : 0)];
++                q4mma_cp16(&sx[buf][tk][o * 16], Xq + (size_t) xr * K + sb * 256 + o * 16, v);
++            }
++            for (int c = threadIdx.x; c < TP * 4; c += WARPS * 32) {
++                const int tk = c >> 2, o = c & 3; const bool v = tk < np;
++                const int xr = xrow[s0 + nb + (v ? tk : 0)];
++                q4mma_cp16(&sd[buf][tk][o], Xds + (size_t) xr * nkc + sb * 4 + o, v);
++            }
++            asm volatile("cp.async.commit_group;\n");
++        };
++        float a0[NT][4], a1[NT][4];
++#pragma unroll
++        for (int n = 0; n < NT; ++n)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) { a0[n][i] = 0.f; a1[n][i] = 0.f; }
++        stage(0, 0);
++        uint4 w0[4], w1[4], hg0, hh0, hg1, hh1;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) { w0[s] = __ldg(q0 + s * 32); if (GLU) w1[s] = __ldg(q1 + s * 32); }
++        hg0 = __ldg(h0 + g); hh0 = __ldg(h0 + g + 8); if (GLU) { hg1 = __ldg(h1 + g); hh1 = __ldg(h1 + g + 8); }
++        for (int sb = 0; sb < nsb; ++sb) {
++            const int buf = sb & 1;
++            if (sb + 1 < nsb) { stage(buf ^ 1, sb + 1); asm volatile("cp.async.wait_group 1;\n"); }
++            else { asm volatile("cp.async.wait_group 0;\n"); }
++            __syncthreads();
++            uint4 nw0[4], nw1[4], nhg0, nhh0, nhg1, nhh1;
++            const int sn = sb + 1 < nsb ? sb + 1 : sb;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) { nw0[s] = __ldg(q0 + (sn * 4 + s) * 32); if (GLU) nw1[s] = __ldg(q1 + (sn * 4 + s) * 32); }
++            nhg0 = __ldg(h0 + sn * 16 + g); nhh0 = __ldg(h0 + sn * 16 + g + 8);
++            if (GLU) { nhg1 = __ldg(h1 + sn * 16 + g); nhh1 = __ldg(h1 + sn * 16 + g + 8); }
++            if (act) {
++#pragma unroll
++                for (int s = 0; s < 4; ++s) {
++                    float dwg[2], mwg[2], dwh[2], mwh[2], dwg1[2], mwg1[2], dwh1[2], mwh1[2];
++#pragma unroll
++                    for (int j = 0; j < 2; ++j) {
++                        q4mma_hdr(hg0, 2 * s + j, dwg[j], mwg[j]); q4mma_hdr(hh0, 2 * s + j, dwh[j], mwh[j]);
++                        if (GLU) { q4mma_hdr(hg1, 2 * s + j, dwg1[j], mwg1[j]); q4mma_hdr(hh1, 2 * s + j, dwh1[j], mwh1[j]); }
++                    }
++                    const uint32_t * wa = (const uint32_t *) &w0[s];
++                    const uint32_t * wb = (const uint32_t *) &w1[s];
++#pragma unroll
++                    for (int n = 0; n < NT; ++n) {
++                        if (n * 8 >= np) break;
++                        const uint4 xv = *(const uint4 *) &sx[buf][n * 8 + g][s * 64 + 16 * t];
++                        const float4 dc0 = sd[buf][n * 8 + 2 * t][s], dc1 = sd[buf][n * 8 + 2 * t + 1][s];
++#pragma unroll
++                        for (int j = 0; j < 2; ++j) {
++                            const uint32_t b0 = j ? xv.z : xv.x, b1 = j ? xv.w : xv.y;
++                            const float da0 = j ? dc0.z : dc0.x, sa0 = j ? dc0.w : dc0.y;
++                            const float da1 = j ? dc1.z : dc1.x, sa1 = j ? dc1.w : dc1.y;
++                            int c[4] = {0, 0, 0, 0};
++                            const uint32_t x0 = wa[2 * j], x1 = wa[2 * j + 1];
++                            q4mma_mma(c, x0 & 0x0F0F0F0F, (x0 >> 4) & 0x0F0F0F0F, x1 & 0x0F0F0F0F, (x1 >> 4) & 0x0F0F0F0F, b0, b1);
++                            a0[n][0] += dwg[j] * da0 * c[0] - mwg[j] * sa0;
++                            a0[n][1] += dwg[j] * da1 * c[1] - mwg[j] * sa1;
++                            a0[n][2] += dwh[j] * da0 * c[2] - mwh[j] * sa0;
++                            a0[n][3] += dwh[j] * da1 * c[3] - mwh[j] * sa1;
++                            if (GLU) {
++                                int d[4] = {0, 0, 0, 0};
++                                const uint32_t y0 = wb[2 * j], y1 = wb[2 * j + 1];
++                                q4mma_mma(d, y0 & 0x0F0F0F0F, (y0 >> 4) & 0x0F0F0F0F, y1 & 0x0F0F0F0F, (y1 >> 4) & 0x0F0F0F0F, b0, b1);
++                                a1[n][0] += dwg1[j] * da0 * d[0] - mwg1[j] * sa0;
++                                a1[n][1] += dwg1[j] * da1 * d[1] - mwg1[j] * sa1;
++                                a1[n][2] += dwh1[j] * da0 * d[2] - mwh1[j] * sa0;
++                                a1[n][3] += dwh1[j] * da1 * d[3] - mwh1[j] * sa1;
++                            }
++                        }
++                    }
++                }
++            }
++#pragma unroll
++            for (int s = 0; s < 4; ++s) { w0[s] = nw0[s]; if (GLU) w1[s] = nw1[s]; }
++            hg0 = nhg0; hh0 = nhh0; if (GLU) { hg1 = nhg1; hh1 = nhh1; }
++            __syncthreads();
++        }
++        if (act) {
++#pragma unroll
++            for (int n = 0; n < NT; ++n) {
++                const int tc = nb + n * 8 + 2 * t; const int r0 = rt * 16 + g;
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const int tk = tc + (i & 1); const int r = r0 + (i >> 1) * 8;
++                    if (tk < ne) {
++                        float v = a0[n][i];
++                        if (GLU) v = v / (1.f + __expf(-v)) * a1[n][i];
++                        dst[(size_t) dsto[s0 + tk] + r] = v;
++                    }
++                }
++            }
++        }
++    }
++}
++
++#include "q4mma-gemm2.cuh"
++#include "q6mma.cuh"
++static void q6mma_repack_expert(const uint8_t * src, uint8_t * dst, int N, int K, cudaStream_t st) {
++    const int nq = (N / 16) * (K / 64) * 32, nh = N * (K / 256);
++    q6mma_repack_q<<<(nq + 255) / 256, 256, 0, st>>>(src, dst, N, K);
++    q6mma_repack_hdr<<<(nh + 255) / 256, 256, 0, st>>>(src, dst, N, K);
++}
++
++template <bool GLU, int WT, int KS>
++__global__ void __launch_bounds__(WT * KS * 32) q4mma_mv(
++        const uint8_t * W0, const uint8_t * W1, size_t eb,
++        const float * X, const int32_t * __restrict__ ids, int ids_s1, int n_used, int s11, int s12, int d1, int d2,
++        float * dst, int N, int K,
++        const uint8_t * __restrict__ Wx0, const uint8_t * __restrict__ Wx1, const float * __restrict__ Xx, float * __restrict__ dstx,
++        const bool blob_main) {
++    extern __shared__ __align__(16) uint8_t smraw[];
++    float4 * sd = (float4 *) smraw; int8_t * sx = (int8_t *) (sd + K / 64);
++    __shared__ float red[KS][WT][4][16];
++    const int s = blockIdx.y; const bool xs = Wx0 && s == (int) gridDim.y - 1; // extra (shared-expert) slot
++    const int j = xs ? 0 : s / n_used, kk = xs ? 0 : s % n_used; const int e = (xs || !ids) ? 0 : ids[j * ids_s1 + kk];
++    if (xs) { W0 = Wx0; W1 = Wx1; X = Xx; dst = dstx; }
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int nkc = K / 64, nsb = K / 256;
++    // R16: issue the first weight item before quantizing x (the loads do not depend on smem)
++    const int wt = warp % WT, ks = warp / WT;
++    const int rt = blockIdx.x * WT + wt;
++    const int sb0 = ks * nsb / KS, sb1 = (ks + 1) * nsb / KS;
++    // R19: dense (ids == nullptr) and shared-slot weights use the tile-local blob layout, routed experts the split layout
++    const bool blob = xs || blob_main;
++    const size_t qoff = blob ? (size_t) rt * nsb * 2304 : (size_t) e * eb + (size_t) rt * nkc * 512;
++    const size_t hoff = blob ? (size_t) rt * nsb * 2304 + (size_t) nsb * 2048 : (size_t) e * eb + (size_t) N * K / 2 + (size_t) rt * nsb * 256;
++    const uint4 * q0 = (const uint4 *) (W0 + qoff) + lane;
++    const uint4 * h0 = (const uint4 *) (W0 + hoff);
++    const uint4 * q1 = GLU ? (const uint4 *) (W1 + qoff) + lane : nullptr;
++    const uint4 * h1 = GLU ? (const uint4 *) (W1 + hoff) : nullptr;
++    float ag = 0, ah = 0, bg = 0, bh = 0;
++    uint4 w0[4], w1[4], hg0, hh0, hg1, hh1;
++    if (sb0 < sb1) {
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) { w0[ss] = __ldg(q0 + (sb0 * 4 + ss) * 32); if (GLU) w1[ss] = __ldg(q1 + (sb0 * 4 + ss) * 32); }
++        hg0 = __ldg(h0 + sb0 * 16 + g); hh0 = __ldg(h0 + sb0 * 16 + g + 8);
++        if (GLU) { hg1 = __ldg(h1 + sb0 * 16 + g); hh1 = __ldg(h1 + sb0 * 16 + g + 8); }
++    }
++    const float * x = X + (size_t) j * s12 + (size_t) kk * s11;
++    // R18: batched x quantize -- each warp issues up to 8 chunk loads at once, then runs the 8 shuffle chains interleaved
++    // (one L2 round trip per batch instead of one per chunk; same per-chunk math -> bit-identical)
++    for (int kb = warp; kb < nkc; kb += 8 * WT * KS) {
++        constexpr int QB = 8;
++        float2 v[QB];
++#pragma unroll
++        for (int u = 0; u < QB; ++u) { const int kc = kb + u * WT * KS; v[u] = kc < nkc ? *(const float2 *) (x + kc * 64 + 2 * lane) : make_float2(0.f, 0.f); }
++        float amax[QB]; int qa[QB], qb[QB], qs[QB]; float dq[QB];
++#pragma unroll
++        for (int u = 0; u < QB; ++u) amax[u] = fmaxf(fabsf(v[u].x), fabsf(v[u].y));
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1)
++#pragma unroll
++            for (int u = 0; u < QB; ++u) amax[u] = fmaxf(amax[u], __shfl_xor_sync(0xffffffff, amax[u], o));
++#pragma unroll
++        for (int u = 0; u < QB; ++u) {
++            dq[u] = amax[u] / 127.f; const float id = dq[u] > 0 ? 1.f / dq[u] : 0.f;
++            qa[u] = __float2int_rn(v[u].x * id); qb[u] = __float2int_rn(v[u].y * id); qs[u] = qa[u] + qb[u];
++        }
++        // min term pairs with the QUANTIZED x (as quantize_mmq_q8_1): s = d * sum(q)
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1)
++#pragma unroll
++            for (int u = 0; u < QB; ++u) qs[u] += __shfl_xor_sync(0xffffffff, qs[u], o);
++#pragma unroll
++        for (int u = 0; u < QB; ++u) {
++            const int kc = kb + u * WT * KS; if (kc >= nkc) break;
++            const float sum = dq[u] * (float) qs[u];
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int k = 2 * lane + h; const int sb = k >> 5, r = k & 31, hi = r >> 4, tt = (r & 15) >> 2, i = r & 3;
++                sx[kc * 64 + 16 * tt + 4 * (2 * sb + hi) + i] = (int8_t) (h ? qb[u] : qa[u]);
++            }
++            if (lane == 0)  { ((float *) &sd[kc])[0] = dq[u]; ((float *) &sd[kc])[1] = sum; }
++            if (lane == 16) { ((float *) &sd[kc])[2] = dq[u]; ((float *) &sd[kc])[3] = sum; }
++        }
++    }
++    __syncthreads();
++    for (int sb = sb0; sb < sb1; ++sb) {
++        uint4 nw0[4], nw1[4], nhg0, nhh0, nhg1, nhh1;
++        const int sn = sb + 1 < sb1 ? sb + 1 : sb;
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) { nw0[ss] = __ldg(q0 + (sn * 4 + ss) * 32); if (GLU) nw1[ss] = __ldg(q1 + (sn * 4 + ss) * 32); }
++        nhg0 = __ldg(h0 + sn * 16 + g); nhh0 = __ldg(h0 + sn * 16 + g + 8);
++        if (GLU) { nhg1 = __ldg(h1 + sn * 16 + g); nhh1 = __ldg(h1 + sn * 16 + g + 8); }
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) {
++            const int kc = sb * 4 + ss;
++            const uint4 xv = *(const uint4 *) &sx[kc * 64 + 16 * t];
++            const float4 dc = sd[kc];
++            const uint32_t * wa = (const uint32_t *) &w0[ss];
++            const uint32_t * wb = (const uint32_t *) &w1[ss];
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                float dwg, mwg, dwh, mwh;
++                q4mma_hdr(hg0, 2 * ss + j, dwg, mwg); q4mma_hdr(hh0, 2 * ss + j, dwh, mwh);
++                const uint32_t b0 = j ? xv.z : xv.x, b1 = j ? xv.w : xv.y;
++                const float da = j ? dc.z : dc.x, sa = j ? dc.w : dc.y;
++                int c[4] = {0, 0, 0, 0};
++                const uint32_t x0 = wa[2 * j], x1 = wa[2 * j + 1];
++                q4mma_mma(c, x0 & 0x0F0F0F0F, (x0 >> 4) & 0x0F0F0F0F, x1 & 0x0F0F0F0F, (x1 >> 4) & 0x0F0F0F0F, b0, b1);
++                ag += dwg * da * c[0] - mwg * sa; ah += dwh * da * c[2] - mwh * sa;
++                if (GLU) {
++                    float dwg1, mwg1, dwh1, mwh1;
++                    q4mma_hdr(hg1, 2 * ss + j, dwg1, mwg1); q4mma_hdr(hh1, 2 * ss + j, dwh1, mwh1);
++                    int d[4] = {0, 0, 0, 0};
++                    const uint32_t y0 = wb[2 * j], y1 = wb[2 * j + 1];
++                    q4mma_mma(d, y0 & 0x0F0F0F0F, (y0 >> 4) & 0x0F0F0F0F, y1 & 0x0F0F0F0F, (y1 >> 4) & 0x0F0F0F0F, b0, b1);
++                    bg += dwg1 * da * d[0] - mwg1 * sa; bh += dwh1 * da * d[2] - mwh1 * sa;
++                }
++            }
++        }
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) { w0[ss] = nw0[ss]; if (GLU) w1[ss] = nw1[ss]; }
++        hg0 = nhg0; hh0 = nhh0; if (GLU) { hg1 = nhg1; hh1 = nhh1; }
++    }
++    if (KS > 1) {
++        if (t == 0) { red[ks][wt][0][g] = ag; red[ks][wt][1][g] = ah; red[ks][wt][2][g] = bg; red[ks][wt][3][g] = bh; }
++        __syncthreads();
++        if (ks != 0) return;
++        if (t == 0) {
++#pragma unroll
++            for (int q = 1; q < KS; ++q) { ag += red[q][wt][0][g]; ah += red[q][wt][1][g]; bg += red[q][wt][2][g]; bh += red[q][wt][3][g]; }
++        }
++    }
++    if (t == 0 && rt * 16 < N) {
++        float vg = ag, vh = ah;
++        if (GLU) { vg = vg / (1.f + __expf(-vg)) * bg; vh = vh / (1.f + __expf(-vh)) * bh; }
++        float * o = dst + (size_t) j * d2 + (size_t) kk * d1 + rt * 16;
++        o[g] = vg; o[g + 8] = vh;
++    }
++}
++
++
++struct q4mma_args {
++    const uint8_t * w0; const uint8_t * w1; size_t eb; int N, K, E;
++    const float * x; const int32_t * ids; int ids_s1, n_used, T; int s11, s12, d1, d2; bool bcast; float * dst;
++    const uint8_t * wx0 = nullptr; const uint8_t * wx1 = nullptr; const float * xx = nullptr; float * dstx = nullptr; // decode shared slot
++    bool q6 = false; // R15: w0 is a q6mma-repacked q6_K expert tensor (plain, no GLU)
++};
++
++
++// R19h: dense (blob) multi-token GEMV for 2..8 tokens (MTP verify / small batches). The m16n8k32 mma already has 8
++// columns: lane group g feeds token g's quantized x as the B fragment, and c[0..3] give rows g / g + 8 for tokens 2t / 2t + 1.
++// Each weight byte is read once for all tokens; every column's arithmetic (and its order) is that of q4mma_mv for that
++// token, so a token's output is bit-identical to running it alone through the decode kernel.
++template <bool GLU, int WT, int KS>
++__global__ void __launch_bounds__(WT * KS * 32) q4mma_mvt(
++        const uint8_t * __restrict__ W0, const uint8_t * __restrict__ W1, const int8_t * __restrict__ Xq, const float4 * __restrict__ Xds,
++        int d2, float * __restrict__ dst, int N, int K, int T) {
++    const int nkc = K / 64, nsb = K / 256;
++    __shared__ float red[KS > 1 ? KS : 1][WT][8][32];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int wt = warp % WT, ks = warp / WT;
++    const int rt = blockIdx.x * WT + wt;
++    const int sb0 = ks * nsb / KS, sb1 = (ks + 1) * nsb / KS;
++    const size_t qoff = (size_t) rt * nsb * 2304, hoff = qoff + (size_t) nsb * 2048;
++    const uint4 * q0 = (const uint4 *) (W0 + qoff) + lane;
++    const uint4 * h0 = (const uint4 *) (W0 + hoff);
++    const uint4 * q1 = GLU ? (const uint4 *) (W1 + qoff) + lane : nullptr;
++    const uint4 * h1 = GLU ? (const uint4 *) (W1 + hoff) : nullptr;
++    uint4 w0[4], w1[4], hg0, hh0, hg1, hh1;
++    if (sb0 < sb1) {
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) { w0[ss] = __ldg(q0 + (sb0 * 4 + ss) * 32); if (GLU) w1[ss] = __ldg(q1 + (sb0 * 4 + ss) * 32); }
++        hg0 = __ldg(h0 + sb0 * 16 + g); hh0 = __ldg(h0 + sb0 * 16 + g + 8);
++        if (GLU) { hg1 = __ldg(h1 + sb0 * 16 + g); hh1 = __ldg(h1 + sb0 * 16 + g + 8); }
++    }
++    const int tb = g < T ? g : 0;                                   // B column g = token g
++    const int c0 = 2 * t < T ? 2 * t : 0, c1 = 2 * t + 1 < T ? 2 * t + 1 : 0; // C columns of this lane
++    const int8_t * sxb = Xq + (size_t) tb * K; const float4 * sd0 = Xds + c0 * nkc; const float4 * sd1 = Xds + c1 * nkc;
++    float a00 = 0, a01 = 0, a10 = 0, a11 = 0, b00 = 0, b01 = 0, b10 = 0, b11 = 0;
++    for (int sb = sb0; sb < sb1; ++sb) {
++        uint4 nw0[4], nw1[4], nhg0, nhh0, nhg1, nhh1;
++        const int sn = sb + 1 < sb1 ? sb + 1 : sb;
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) { nw0[ss] = __ldg(q0 + (sn * 4 + ss) * 32); if (GLU) nw1[ss] = __ldg(q1 + (sn * 4 + ss) * 32); }
++        nhg0 = __ldg(h0 + sn * 16 + g); nhh0 = __ldg(h0 + sn * 16 + g + 8);
++        if (GLU) { nhg1 = __ldg(h1 + sn * 16 + g); nhh1 = __ldg(h1 + sn * 16 + g + 8); }
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) {
++            const int kc = sb * 4 + ss;
++            const uint4 xv = __ldg((const uint4 *) &sxb[kc * 64 + 16 * t]);
++            const float4 e0 = __ldg(sd0 + kc), e1 = __ldg(sd1 + kc);
++            const uint32_t * wa = (const uint32_t *) &w0[ss];
++            const uint32_t * wb = (const uint32_t *) &w1[ss];
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                float dwg, mwg, dwh, mwh;
++                q4mma_hdr(hg0, 2 * ss + j, dwg, mwg); q4mma_hdr(hh0, 2 * ss + j, dwh, mwh);
++                const uint32_t b0 = j ? xv.z : xv.x, b1 = j ? xv.w : xv.y;
++                const float da0 = j ? e0.z : e0.x, sa0 = j ? e0.w : e0.y, da1 = j ? e1.z : e1.x, sa1 = j ? e1.w : e1.y;
++                int c[4] = {0, 0, 0, 0};
++                const uint32_t x0 = wa[2 * j], x1 = wa[2 * j + 1];
++                q4mma_mma(c, x0 & 0x0F0F0F0F, (x0 >> 4) & 0x0F0F0F0F, x1 & 0x0F0F0F0F, (x1 >> 4) & 0x0F0F0F0F, b0, b1);
++                a00 += dwg * da0 * c[0] - mwg * sa0; a10 += dwh * da0 * c[2] - mwh * sa0;
++                a01 += dwg * da1 * c[1] - mwg * sa1; a11 += dwh * da1 * c[3] - mwh * sa1;
++                if (GLU) {
++                    float dwg1, mwg1, dwh1, mwh1;
++                    q4mma_hdr(hg1, 2 * ss + j, dwg1, mwg1); q4mma_hdr(hh1, 2 * ss + j, dwh1, mwh1);
++                    int d[4] = {0, 0, 0, 0};
++                    const uint32_t y0 = wb[2 * j], y1 = wb[2 * j + 1];
++                    q4mma_mma(d, y0 & 0x0F0F0F0F, (y0 >> 4) & 0x0F0F0F0F, y1 & 0x0F0F0F0F, (y1 >> 4) & 0x0F0F0F0F, b0, b1);
++                    b00 += dwg1 * da0 * d[0] - mwg1 * sa0; b10 += dwh1 * da0 * d[2] - mwh1 * sa0;
++                    b01 += dwg1 * da1 * d[1] - mwg1 * sa1; b11 += dwh1 * da1 * d[3] - mwh1 * sa1;
++                }
++            }
++        }
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) { w0[ss] = nw0[ss]; if (GLU) w1[ss] = nw1[ss]; }
++        hg0 = nhg0; hh0 = nhh0; if (GLU) { hg1 = nhg1; hh1 = nhh1; }
++    }
++    if (KS > 1) {
++        float * r = &red[ks][wt][0][lane];
++        r[0] = a00; r[32] = a01; r[64] = a10; r[96] = a11; r[128] = b00; r[160] = b01; r[192] = b10; r[224] = b11;
++        __syncthreads();
++        if (ks != 0) return;
++#pragma unroll
++        for (int q = 1; q < KS; ++q) {
++            const float * u = &red[q][wt][0][lane];
++            a00 += u[0]; a01 += u[32]; a10 += u[64]; a11 += u[96]; b00 += u[128]; b01 += u[160]; b10 += u[192]; b11 += u[224];
++        }
++    }
++    if (rt * 16 >= N) return;
++    if (GLU) {
++        a00 = a00 / (1.f + __expf(-a00)) * b00; a10 = a10 / (1.f + __expf(-a10)) * b10;
++        a01 = a01 / (1.f + __expf(-a01)) * b01; a11 = a11 / (1.f + __expf(-a11)) * b11;
++    }
++    if (2 * t < T)     { float * o = dst + (size_t) (2 * t) * d2 + rt * 16;     o[g] = a00; o[g + 8] = a10; }
++    if (2 * t + 1 < T) { float * o = dst + (size_t) (2 * t + 1) * d2 + rt * 16; o[g] = a01; o[g + 8] = a11; }
++}
++
++// dense blob weight, 2..8 tokens: true if q4mma_mvt took it. x is quantized once by q4mma_quant (same math and
++// layout as q4mma_mv's in-kernel quantize, so each token's output equals its decode-kernel result bit for bit).
++template <bool GLU>
++static bool q4mma_mvt_run(ggml_backend_cuda_context & ctx, const q4mma_args & a) {
++    const int K = a.K, N = a.N, T = a.T, nsb = K / 256;
++    if (a.ids || T < 2 || T > 8 || N % 16 != 0) return false;
++    int wt = 1, ks = 1;
++    if (nsb >= 8 && N <= 512) { ks = 8; } else if (nsb >= 4 && N % 32 == 0) { wt = 2; ks = 4; } else if (nsb >= 4) { ks = 4; }
++    cudaStream_t st = ctx.stream();
++    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), (size_t) T * K);
++    ggml_cuda_pool_alloc<float4> xds(ctx.pool(), (size_t) T * (K / 64));
++    q4mma_quant<<<dim3((K / 64 + 3) / 4, T), 128, 0, st>>>(a.x, nullptr, a.s12, true, xq.get(), xds.get(), K);
++#define Q4MVT(w, k) q4mma_mvt<GLU, w, k><<<N / (16 * w), w * k * 32, 0, st>>>(a.w0, a.w1, xq.get(), xds.get(), a.d2, a.dst, N, K, T)
++    if (ks == 8) Q4MVT(1, 8); else if (wt == 2) Q4MVT(2, 4); else if (ks == 4) Q4MVT(1, 4); else Q4MVT(1, 1);
++#undef Q4MVT
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++static void q6mma_run(ggml_backend_cuda_context & ctx, const q4mma_args & a) {
++    cudaStream_t st = ctx.stream();
++    const int K = a.K, N = a.N, E = a.E, n_used = a.n_used, T = a.T;
++    const int S = n_used * T; const int R = a.bcast ? T : S;
++    GGML_ASSERT(!a.wx0 && !a.w1);
++    if (T == 1 && K <= 16384) {
++        const size_t smem = K + K / 4; const int nsb = K / 256;
++#define Q6MV(wt, ks) q6mma_mv<wt, ks><<<dim3(N / (16 * wt), S), wt * ks * 32, smem, st>>>(a.w0, a.eb, a.x, a.ids, a.ids_s1, \
++            n_used, a.bcast ? 0 : a.s11, a.s12, a.d1, a.d2, a.dst, N, K)
++        if (nsb >= 4) Q6MV(1, 4); else if (N % 64 == 0) Q6MV(4, 1); else Q6MV(1, 1);
++#undef Q6MV
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    ggml_cuda_pool_alloc<int> eoff(ctx.pool(), E + 1), xrow(ctx.pool(), S), srco(ctx.pool(), S), dsto(ctx.pool(), S);
++    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), (size_t) R * K);
++    ggml_cuda_pool_alloc<float4> xds(ctx.pool(), (size_t) R * (K / 64));
++    q4mma_route<<<1, 1024, 2 * E * sizeof(int), st>>>(a.ids, a.ids_s1, n_used, T, E, a.s11, a.s12, a.d1, a.d2, a.bcast,
++        eoff.get(), xrow.get(), srco.get(), dsto.get());
++    q6mma_quant<<<dim3((K / 64 + 3) / 4, R), 128, 0, st>>>(a.x, srco.get(), a.s12, a.bcast, xq.get(), xds.get(), K);
++    constexpr int WARPS = 4;
++    const int per = (S + E - 1) / E;
++    int nt = (T <= 8 && per <= 8) ? 1 : per <= 8 ? 2 : per <= 16 ? 3 : 4;
++    while (nt > 1 && q4mma2_smem(nt, K) > 48 * 1024) --nt;
++    const size_t sm2 = q4mma2_smem(nt, K);
++    GGML_ASSERT(sm2 <= 48 * 1024);
++    int rpw = 4; int gx = (N / 16 + WARPS * rpw - 1) / (WARPS * rpw);
++    if (E * gx < 128) { rpw = 1; gx = (N / 16 + WARPS - 1) / WARPS; }
++    int gz = 1;
++    if (E * gx < 64) gz = std::max(1, std::min((per + nt * 8 - 1) / (nt * 8), (64 * 4) / std::max(1, E * gx)));
++    const dim3 grid(gx, E, gz);
++#define Q6G(n, r) q6mma_gemm2<n, WARPS, r><<<grid, WARPS * 32, sm2, st>>>(a.w0, a.eb, xq.get(), xds.get(), \
++        eoff.get(), xrow.get(), dsto.get(), a.dst, N, K)
++#define Q6GR(n) do { if (rpw == 4) Q6G(n, 4); else Q6G(n, 1); } while (0)
++    if (nt == 1) Q6GR(1); else if (nt == 2) Q6GR(2); else if (nt == 3) Q6GR(3); else Q6GR(4);
++#undef Q6GR
++#undef Q6G
++    CUDA_CHECK(cudaGetLastError());
++}
++
++template <bool GLU>
++static void q4mma_run(ggml_backend_cuda_context & ctx, const q4mma_args & a) {
++    cudaStream_t st = ctx.stream();
++    const int K = a.K, N = a.N, E = a.E, n_used = a.n_used, T = a.T;
++    const int S = n_used * T; const int R = a.bcast ? T : S;
++    if (T == 1 && K <= 16384) { // decode: one block per slot, quantize in smem, no route/quant launches
++        const size_t smem = K + K / 4; const int nsb = K / 256;
++        const int ny = S + (a.wx0 ? 1 : 0);
++#define Q4MV(wt, ks) q4mma_mv<GLU, wt, ks><<<dim3(N / (16 * wt), ny), wt * ks * 32, smem, st>>>(a.w0, a.w1, a.eb, a.x, a.ids, a.ids_s1, \
++            n_used, a.bcast ? 0 : a.s11, a.s12, a.d1, a.d2, a.dst, N, K, a.wx0, a.wx1, a.xx, a.dstx, a.ids == nullptr)
++        if (a.ids == nullptr && nsb >= 8 && N <= 512) Q4MV(1, 8);        // R19 dense geometry (lab, results/r18)
++        else if (a.ids == nullptr && nsb >= 4 && N % 32 == 0) Q4MV(2, 4);
++        else if (nsb >= 4) Q4MV(1, 4); else if (N % 64 == 0) Q4MV(4, 1); else Q4MV(1, 1);
++#undef Q4MV
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    GGML_ASSERT(!a.wx0);
++    ggml_cuda_pool_alloc<int> eoff(ctx.pool(), E + 1), xrow(ctx.pool(), S), srco(ctx.pool(), S), dsto(ctx.pool(), S);
++    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), (size_t) R * K);
++    ggml_cuda_pool_alloc<float4> xds(ctx.pool(), (size_t) R * (K / 64));
++    q4mma_route<<<1, 1024, 2 * E * sizeof(int), st>>>(a.ids, a.ids_s1, n_used, T, E, a.s11, a.s12, a.d1, a.d2, a.bcast,
++        eoff.get(), xrow.get(), srco.get(), dsto.get());
++    q4mma_quant<<<dim3((K / 64 + 3) / 4, R), 128, 0, st>>>(a.x, srco.get(), a.s12, a.bcast, xq.get(), xds.get(), K);
++    constexpr int WARPS = 4;
++    const int per = (S + E - 1) / E; // mean slots per expert
++    // R14: token tile ~ 1.5x the mean expert load so most experts take one pass over their weights (lab sweep
++    // T=128..2048, results/r14): old rule (per<=16 -> 2) re-streamed weights for every expert above the mean.
++    const int nt = (T <= 8 && per <= 8) ? 1 : per <= 8 ? 2 : per <= 16 ? 3 : 4;
++    static const bool g2_on = [] { const char * e = getenv("GGML_CUDA_Q4MMA_GEMM2"); return e ? atoi(e) != 0 : true; }();
++    const size_t sm2 = q4mma2_smem(nt, K);
++    if (!GLU && g2_on && sm2 <= 48 * 1024) {
++        // R14 q4mma_gemm2: X staged once, barrier-free weight streaming, RPW row tiles per warp (bit-identical results)
++        int rpw = 4; int gx = (N / 16 + WARPS * rpw - 1) / (WARPS * rpw);
++        if (E * gx < 128) { rpw = 1; gx = (N / 16 + WARPS - 1) / WARPS; }
++        int gz = 1;
++        if (E * gx < 64) gz = std::max(1, std::min((per + nt * 8 - 1) / (nt * 8), (64 * 4) / std::max(1, E * gx)));
++        const dim3 grid(gx, E, gz);
++#define Q4MMA_L2(n, r) q4mma_gemm2<n, false, WARPS, r><<<grid, WARPS * 32, sm2, st>>>(a.w0, a.w1, a.eb, xq.get(), xds.get(), \
++        eoff.get(), xrow.get(), dsto.get(), a.dst, N, K)
++#define Q4MMA_L2R(n) do { if (rpw == 4) Q4MMA_L2(n, 4); else Q4MMA_L2(n, 1); } while (0)
++        if (nt == 1) Q4MMA_L2R(1); else if (nt == 2) Q4MMA_L2R(2); else if (nt == 3) Q4MMA_L2R(3); else Q4MMA_L2R(4);
++#undef Q4MMA_L2R
++#undef Q4MMA_L2
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    // dense / few experts: split the slot passes over grid.z so the grid fills the GPU
++    const int gx = (N / 16 + WARPS - 1) / WARPS;
++    int gz = 1;
++    if (E * gx < 64) gz = std::max(1, std::min((per + nt * 8 - 1) / (nt * 8), (64 * 4) / std::max(1, E * gx)));
++    const dim3 grid(gx, E, gz);
++#define Q4MMA_L(n) q4mma_gemm<n, GLU, WARPS><<<grid, WARPS * 32, 0, st>>>(a.w0, a.w1, a.eb, xq.get(), xds.get(), \
++        eoff.get(), xrow.get(), dsto.get(), a.dst, N, K, a.ids == nullptr)
++    if (nt == 1) Q4MMA_L(1); else if (nt == 2) Q4MMA_L(2); else if (nt == 3) Q4MMA_L(3); else Q4MMA_L(4);
++#undef Q4MMA_L
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// MUL_MAT_ID or MUL_MAT (ids == nullptr) argument setup
++static q4mma_args q4mma_make_args(const ggml_tensor * w0, const ggml_tensor * w1, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    q4mma_args a{};
++    a.w0 = (const uint8_t *) w0->data; a.w1 = w1 ? (const uint8_t *) w1->data : nullptr;
++    a.K = w0->ne[0]; a.N = w0->ne[1]; a.E = w0->ne[2]; a.eb = w0->nb[2];
++    a.x = (const float *) src1->data; a.dst = (float *) dst->data; a.q6 = w0->type == GGML_TYPE_Q6_K;
++    if (ids) {
++        a.ids = (const int32_t *) ids->data; a.ids_s1 = ids->nb[1] / sizeof(int32_t); a.n_used = ids->ne[0]; a.T = ids->ne[1];
++        a.bcast = src1->ne[1] == 1; a.s11 = src1->nb[1] / sizeof(float); a.s12 = src1->nb[2] / sizeof(float);
++        a.d1 = dst->nb[1] / sizeof(float); a.d2 = dst->nb[2] / sizeof(float);
++    } else {
++        a.ids = nullptr; a.ids_s1 = 0; a.n_used = 1; a.T = src1->ne[1];
++        a.bcast = true; a.s11 = 0; a.s12 = src1->nb[1] / sizeof(float); a.d1 = 0; a.d2 = dst->nb[1] / sizeof(float);
++    }
++    return a;
++}
++
++static bool q4mma_src1_ok(const ggml_tensor * w, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->ne[0] != w->ne[0] || src1->ne[3] != 1) return false;
++    if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) return false;
++    if (ids) return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == src1->ne[2] &&
++                    (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]);
++    return w->ne[2] == 1 && src1->ne[2] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 && dst->ne[1] == src1->ne[1];
++}
++
++// R19: multi-token use of a blob-repacked dense weight -> stock mmq with the weight pointer tagged (bit 0); the q4_K mmq
++// loader reads the blob layout directly (same bytes, remapped addresses), so prefill keeps mmq's tiles and schedule.
++static ggml_tensor q4mma_tagged(const ggml_tensor * w) {
++    ggml_tensor t = *w; t.data = (char *) w->data + 1; return t; // bit 0 tags the blob layout for the mmq loader
++}
++static void q4mma_blob_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * src1, ggml_tensor * dst,
++        const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
++    const ggml_tensor wt = q4mma_tagged(w);
++    if (!fusion) { ggml_cuda_mul_mat_q(ctx, &wt, src1, nullptr, dst, nullptr); return; }
++    const ggml_tensor gt = q4mma_tagged(fusion->gate); // fused GLU: up = w, gate = fusion->gate, both blob
++    ggml_cuda_mm_fusion_args_host f = *fusion; f.gate = &gt;
++    ggml_cuda_mul_mat_q(ctx, &wt, src1, nullptr, dst, &f);
++}
++static bool q4mma_is_blob(const ggml_tensor * w) { return w->ne[2] == 1; }
++
++// dense weights: 0 = only the shared-expert gate/up that ride in the routed decode launch,
++// 1 (default, R19) = every eligible dense q4_K weight, repacked in the tile-local blob layout: decode on q4mma_mv,
++// multi-token on stock mmq through the blob-aware q4_K loader (GLU pairs on the blob-aware q4mma GEMM)
++static int q4mma_dense_mode() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_Q4MMA_DENSE"); return e ? atoi(e) : 1; }();
++    return v;
++}
++static bool q4mma_take(ggml_backend_cuda_context & ctx, const ggml_tensor * w, bool dense, bool shared_slot = false) {
++    if (((uintptr_t) w->data) & 7) return false; // R19: tagged blob weight on its way into stock mmq
++    if (ggml_cuda_q4mma_is_repacked(w)) return true;
++    if (!dense && q4mma_is_blob(w)) return false; // routed path keeps the split layout; a 1-expert MUL_MAT_ID stays stock
++    if (!q4mma_enabled() || (dense && !shared_slot && q4mma_dense_mode() == 0) || !q4mma_eligible(w, /*allow_q6=*/!dense)) return false;
++    return q4mma_ensure(ctx, w);
++}
++
++bool ggml_cuda_q4mma_try_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
++    if (!fusion || !fusion->gate) return false;
++    if (fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale) return false;
++    if (fusion->glu_op != GGML_GLU_OP_SWIGLU) return false;
++    const ggml_tensor * gate = fusion->gate;
++    if (up->type != GGML_TYPE_Q4_K || gate->type != GGML_TYPE_Q4_K) return false; // q6mma (R15) is plain-only
++    if (!ggml_are_same_shape(up, gate) || up->nb[2] != gate->nb[2] || !q4mma_src1_ok(up, src1, ids, dst)) return false;
++    const bool dense = ids == nullptr;
++    // shared expert (routed + shared fusion, decode)
++    const ggml_tensor * sup = nullptr; ggml_tensor * sd = fusion->shared_up ? fusion->shared_dst : nullptr;
++    if (sd) sup = sd->src[1]->src[0] == fusion->shared_up ? sd->src[1] : sd->src[0];
++    if (!(q4mma_take(ctx, gate, dense) && q4mma_take(ctx, up, dense))) {
++        if (ggml_cuda_q4mma_is_repacked(gate) || ggml_cuda_q4mma_is_repacked(up)) GGML_ABORT("q4mma: partially repacked gate/up pair");
++        return false;
++    }
++    q4mma_args a = q4mma_make_args(gate, up, src1, ids, dst);
++    // R19: dense multi-token GLU (shared expert at prefill / verify) -> stock mmq fused GLU through the blob loader
++    // (r18a ran this op on stock mmq; the q4mma GEMM on it was 24 % slower, results/r19/prof)
++    if (dense && !sd && a.T > 1) { if (!q4mma_mvt_run<true>(ctx, a)) { q4mma_blob_mmq(ctx, up, src1, dst, fusion); } return true; }
++    bool shared_done = false;
++    if (sd) {
++        const ggml_tensor * sg = fusion->shared_gate; const ggml_tensor * su = fusion->shared_up; const ggml_tensor * sx = sup->src[1];
++        const bool fits = a.T == 1 && ggml_are_same_shape(sg, su) && su->ne[0] == up->ne[0] && su->ne[1] == up->ne[1] && su->ne[2] == 1 &&
++                          q4mma_src1_ok(su, sx, nullptr, sd) && sx->ne[1] == 1;
++        if (fits && q4mma_take(ctx, sg, true, true) && q4mma_take(ctx, su, true, true)) {
++            a.wx0 = (const uint8_t *) sg->data; a.wx1 = (const uint8_t *) su->data; a.xx = (const float *) sx->data; a.dstx = (float *) sd->data;
++            shared_done = true;
++        }
++    }
++    q4mma_run<true>(ctx, a);
++    if (sd && !shared_done) {
++        ggml_cuda_mm_fusion_args_host f2{};
++        f2.gate = fusion->shared_gate; f2.glu_op = fusion->glu_op; f2.glu_limit = fusion->glu_limit;
++        if (sd->ne[1] > 1) {
++            // Multi-token (prefill / verify): the vec fallback cannot take a dense
++            // dst with ne[1] > 1 (its fusion branch asserts ids || ne[1] == 1).
++            // Take the shared pair into the repack so the recursive call runs it
++            // on the q4mma GEMM path instead.
++            if (!(q4mma_take(ctx, fusion->shared_gate, true, true) && q4mma_take(ctx, fusion->shared_up, true, true) &&
++                  ggml_cuda_q4mma_try_fused(ctx, fusion->shared_up, sup->src[1], nullptr, sd, &f2))) {
++                GGML_ABORT("q4mma: shared expert fallback unsupported for multi-token dst");
++            }
++        } else if (!ggml_cuda_q4mma_try_fused(ctx, fusion->shared_up, sup->src[1], nullptr, sd, &f2)) {
++            ggml_cuda_mul_mat_vec_q(ctx, fusion->shared_up, sup->src[1], nullptr, sd, &f2);
++        }
++    }
++    return true;
++}
++
++bool ggml_cuda_q4mma_try_plain(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst) {
++    if (!q4mma_src1_ok(src0, src1, ids, dst)) {
++        if (ggml_cuda_q4mma_is_repacked(src0)) GGML_ABORT("q4mma: repacked weight with unsupported src1/dst layout");
++        return false;
++    }
++    if (!q4mma_take(ctx, src0, ids == nullptr)) return false;
++    const q4mma_args a = q4mma_make_args(src0, nullptr, src1, ids, dst);
++    if (!ids && !(a.T == 1 && a.K <= 16384)) { if (!q4mma_mvt_run<false>(ctx, a)) { q4mma_blob_mmq(ctx, src0, src1, dst); } return true; }
++    if (a.q6) q6mma_run(ctx, a); else q4mma_run<false>(ctx, a);
++    return true;
++}
++
++bool ggml_cuda_q4mma_dispatch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
++    if (((uintptr_t) src0->data) & 7) return false; // R19: tagged blob weight -> stock mmq loader
++    if (fusion && fusion->gate) {
++        if (ggml_cuda_q4mma_try_fused(ctx, src0, src1, ids, dst, fusion)) return true;
++        if (ggml_cuda_q4mma_is_repacked(src0) || ggml_cuda_q4mma_is_repacked(fusion->gate)) {
++            fprintf(stderr, "q4mma: %s ids=%d src1 %s [%lld,%lld,%lld] nb1 %zu dst [%lld,%lld,%lld] glu %d bias %d/%d scale %d/%d\n", src0->name, ids != nullptr,
++                ggml_type_name(src1->type), (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2], src1->nb[1],
++                (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (int) fusion->glu_op,
++                fusion->x_bias != nullptr, fusion->gate_bias != nullptr, fusion->x_scale != nullptr, fusion->gate_scale != nullptr);
++            GGML_ABORT("q4mma: repacked weight on an unsupported fused path");
++        }
++        return false;
++    }
++    if (fusion && (fusion->x_bias || fusion->x_scale)) {
++        if (ggml_cuda_q4mma_is_repacked(src0)) GGML_ABORT("q4mma: repacked weight on an unsupported fused path (bias/scale)");
++        return false;
++    }
++    return ggml_cuda_q4mma_try_plain(ctx, src0, src1, ids, dst);
++}
++
++bool ggml_cuda_q4mma_glu_ok(const ggml_tensor * w) {
++    if (w->type != GGML_TYPE_Q4_K) return false;
++    return ggml_cuda_q4mma_is_repacked(w) || (q4mma_enabled() && q4mma_eligible(w));
++}
+diff --git a/ggml/src/ggml-cuda/q4mma.cuh b/ggml/src/ggml-cuda/q4mma.cuh
+new file mode 100644
+index 000000000..976dbdb1f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q4mma.cuh
+@@ -0,0 +1,22 @@
++#pragma once
++// q4mma: size-neutral, mma-ready offline (lazy, in-place) repack of q4_K MoE expert weights
++// (Marlin-style 16-row interleave, q4_K headers kept byte-for-byte) + int8 mma.m16n8k32 grouped GEMM.
++// Round 13, docs/10. Opt-in/out: GGML_CUDA_Q4MMA=0 disables (default per ggml_cuda_q4mma_enabled()).
++#include "common.cuh"
++
++// fused routed gate/up + GLU (src0 = up, fusion->gate = gate). Returns true if handled.
++bool ggml_cuda_q4mma_try_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
++// plain MUL_MAT_ID on a tensor that is already repacked. Returns true if handled.
++bool ggml_cuda_q4mma_try_plain(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst);
++bool ggml_cuda_q4mma_is_repacked(const ggml_tensor * t);
++// any write into [ptr, ptr+size) drops the repacked mark of overlapping tensors (the new bytes are plain q4_K)
++void ggml_cuda_q4mma_invalidate(const void * ptr, size_t size);
++// entry for the mmvq / mmq / mmq-few hooks
++bool ggml_cuda_q4mma_dispatch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
++// bumps whenever the set of repacked tensors changes: captured CUDA graphs older than this must be re-warmed
++uint64_t ggml_cuda_q4mma_epoch();
++// true when q4mma is enabled and this expert weight can take the fused gate/up path
++bool ggml_cuda_q4mma_glu_ok(const ggml_tensor * w);
+diff --git a/ggml/src/ggml-cuda/q6mma.cuh b/ggml/src/ggml-cuda/q6mma.cuh
+new file mode 100644
+index 000000000..c86218497
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q6mma.cuh
+@@ -0,0 +1,297 @@
++#pragma once
++// Round 15: q6mma -- size-neutral, mma-ready repack of q6_K MoE expert weights (the q4mma idea for q6_K).
++// Per expert (N rows, K): QL [N/16][K/64][32 lanes][16 B]  low nibbles, byte = lo(row g,k) | lo(row g+8,k)<<4 (q4mma layout)
++//                         QH [N/16][K/256][32 lanes][32 B] 2-bit highs, 8 B per 64-chunk: word p (w=2p,2p+1), byte i:
++//                            bits0-1 hi(g,w=2p) 2-3 hi(g+8,w=2p) 4-5 hi(g,w=2p+1) 6-7 hi(g+8,w=2p+1)
++//                         SC [N/16][K/256][16 rows][16 B] int8 scales (verbatim), D [N/16][K/256][16 rows] half (verbatim)
++// = 210 B / 256 weights, identical to q6_K. Math: two m16n8k16 u8.s8 mma per 32-block (one per q6_K 16-group scale),
++// unsigned q (0..63) and the -32 offset applied in integer with per-16 activation sums: dot = c - 32*sum16(xq).
++// Activations (Q6 variant of the q4mma quant): float4 per 64-chunk = {d0, int(s16a | s16b<<16), d1, int(s16c | s16d<<16)}.
++// Needs q4mma_cp16 from q4mma.cu / the lab.
++
++__device__ __forceinline__ void q6mma_mma16(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
++                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(b0));
++}
++__device__ __forceinline__ int q6k_q_d(const uint8_t * blk, int i) { // unsigned 6-bit value (0..63) of weight i of a q6_K block
++    const int n = i >> 7, j = i & 127, quad = j >> 5, l = j & 31;
++    const int lo = (blk[n * 64 + (quad & 1) * 32 + l] >> (quad & 2 ? 4 : 0)) & 15;
++    const int hi = (blk[128 + n * 32 + l] >> (2 * quad)) & 3;
++    return lo | (hi << 4);
++}
++static __host__ __device__ __forceinline__ size_t q6mma_off_qh(int N, int K) { return (size_t) N * K / 2; }
++static __host__ __device__ __forceinline__ size_t q6mma_off_sc(int N, int K) { return (size_t) N * K / 2 + (size_t) N * K / 4; }
++static __host__ __device__ __forceinline__ size_t q6mma_off_d (int N, int K) { return (size_t) N * K / 2 + (size_t) N * K / 4 + (size_t) N * K / 16; }
++
++__global__ void q6mma_repack_q(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, int N, int K) {
++    const int nkc = K / 64, nsb = K / 256;
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x; // (rt, kc, lane)
++    if (idx >= (N / 16) * nkc * 32) return;
++    const int lane = idx & 31, kc = (idx >> 5) % nkc, rt = (idx >> 5) / nkc;
++    const int g = lane >> 2, t = lane & 3;
++    uint32_t o[4], h[2] = {0, 0};
++#pragma unroll
++    for (int w = 0; w < 4; ++w) {
++        uint32_t v = 0;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int k = kc * 64 + (w >> 1) * 32 + (w & 1) * 16 + 4 * t + i;
++            const int qg = q6k_q_d(src + ((size_t) (rt * 16 + g) * nsb + k / 256) * 210, k % 256);
++            const int qh = q6k_q_d(src + ((size_t) (rt * 16 + g + 8) * nsb + k / 256) * 210, k % 256);
++            v |= (uint32_t) ((qg & 15) | ((qh & 15) << 4)) << (8 * i);
++            const int sh = 8 * i + 4 * (w & 1);
++            h[w >> 1] |= (uint32_t) (((qg >> 4) & 3) | (((qh >> 4) & 3) << 2)) << sh;
++        }
++        o[w] = v;
++    }
++    *(uint4 *) (dst + (size_t) idx * 16) = make_uint4(o[0], o[1], o[2], o[3]);
++    *(uint2 *) (dst + q6mma_off_qh(N, K) + (((size_t) rt * nsb + kc / 4) * 32 + lane) * 32 + (kc % 4) * 8) = make_uint2(h[0], h[1]);
++}
++__global__ void q6mma_repack_hdr(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, int N, int K) {
++    const int nsb = K / 256;
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x; // (rt, sb, r)
++    if (idx >= N * nsb) return;
++    const int r = idx & 15, sb = (idx >> 4) % nsb, rt = (idx >> 4) / nsb;
++    const uint8_t * b = src + ((size_t) (rt * 16 + r) * nsb + sb) * 210;
++    uint4 sc; memcpy(&sc, b + 192, 16);
++    *(uint4 *) (dst + q6mma_off_sc(N, K) + (size_t) idx * 16) = sc;
++    *(uint16_t *) (dst + q6mma_off_d(N, K) + (size_t) idx * 2) = *(const uint16_t *) (b + 208);
++}
++
++// per-64-chunk activation quantize for one warp (lane owns k = 2*lane, 2*lane+1 of the chunk); writes the permuted
++// int8 chunk to o[] and the Q6 ds float4 to ds (lanes 0 and 16 write).
++__device__ __forceinline__ void q6mma_quant_chunk(const float2 v, int lane, int8_t * o, float * ds) {
++    float amax = fmaxf(fabsf(v.x), fabsf(v.y));
++#pragma unroll
++    for (int of = 8; of > 0; of >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, of));
++    const float d = amax / 127.f; const float id = d > 0 ? 1.f / d : 0.f;
++    const int q0 = __float2int_rn(v.x * id), q1 = __float2int_rn(v.y * id);
++    int qs = q0 + q1;
++#pragma unroll
++    for (int of = 4; of > 0; of >>= 1) qs += __shfl_xor_sync(0xffffffff, qs, of);
++    const int qo = __shfl_down_sync(0xffffffff, qs, 8);
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int k = 2 * lane + h; const int sb = k >> 5, rr = k & 31, hi = rr >> 4, t = (rr & 15) >> 2, i = rr & 3;
++        o[16 * t + 4 * (2 * sb + hi) + i] = (int8_t) (h ? q1 : q0);
++    }
++    const int pk = (qs & 0xFFFF) | (qo << 16);
++    if (lane == 0)  { ds[0] = d; ds[1] = __int_as_float(pk); }
++    if (lane == 16) { ds[2] = d; ds[3] = __int_as_float(pk); }
++}
++__global__ void q6mma_quant(const float * __restrict__ X, const int * __restrict__ srco, int s12, bool bcast,
++        int8_t * __restrict__ Xq, float4 * __restrict__ Xds, int K) {
++    const int r = blockIdx.y;
++    const int kc = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; if (kc * 64 >= K) return;
++    const int lane = threadIdx.x & 31;
++    const float * x = X + (bcast ? (size_t) r * s12 : (size_t) srco[r]);
++    q6mma_quant_chunk(*(const float2 *) (x + kc * 64 + 2 * lane), lane, Xq + (size_t) r * K + kc * 64, (float *) (Xds + (size_t) r * (K / 64) + kc));
++}
++
++// A operands of one 32-block j (0/1) of a chunk: x0 = QL word 2j, x1 = word 2j+1, H = QH word j
++__device__ __forceinline__ void q6mma_a(uint32_t x0, uint32_t x1, uint32_t H, uint32_t & a0, uint32_t & a1, uint32_t & a2, uint32_t & a3) {
++    a0 = (x0 & 0x0F0F0F0F) | ((H << 4) & 0x30303030);
++    a1 = ((x0 >> 4) & 0x0F0F0F0F) | ((H << 2) & 0x30303030);
++    a2 = (x1 & 0x0F0F0F0F) | (H & 0x30303030);
++    a3 = ((x1 >> 4) & 0x0F0F0F0F) | ((H >> 2) & 0x30303030);
++}
++__device__ __forceinline__ int q6mma_sc(const uint4 & s, int i) { return (int) ((const int8_t *) &s)[i]; }
++
++// prefill / multi-token grouped GEMM: same structure as q4mma_gemm2 (X staged once, barrier-free weight streaming)
++template <int NT, int WARPS, int RPW>
++__global__ void __launch_bounds__(WARPS * 32) q6mma_gemm2(
++        const uint8_t * __restrict__ W, size_t eb,
++        const int8_t * __restrict__ Xq, const float4 * __restrict__ Xds,
++        const int * __restrict__ eoff, const int * __restrict__ xrow, const int * __restrict__ dsto,
++        float * __restrict__ dst, int N, int K) {
++    constexpr int TP = NT * 8;
++    extern __shared__ __align__(16) uint8_t q6mma_sm[];
++    const int XS = K + Q4MMA2_PAD;
++    int8_t * sx = (int8_t *) q6mma_sm;
++    const int nkc = K / 64, nsb = K / 256;
++    float4 * sd = (float4 *) (q6mma_sm + (size_t) TP * XS);
++    const int e = blockIdx.y; const int s0 = eoff[e]; const int ne = eoff[e + 1] - s0;
++    if (ne == 0) return;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int rt0 = (blockIdx.x * WARPS + warp) * RPW;
++    const int nrt = max(0, min(RPW, N / 16 - rt0));
++    const int nit = nrt * nsb;
++    const uint8_t * We = W + e * eb;
++    const uint4 * qb = (const uint4 *) We + lane;
++    const uint4 * hb = (const uint4 *) (We + q6mma_off_qh(N, K)) + lane * 2;
++    const uint4 * sb_ = (const uint4 *) (We + q6mma_off_sc(N, K));
++    const half * db = (const half *) (We + q6mma_off_d(N, K));
++
++    for (int nb = blockIdx.z * TP; nb < ne; nb += gridDim.z * TP) {
++        const int np = min(TP, ne - nb);
++        __syncthreads();
++        const int c16 = K / 16;
++        for (int c = threadIdx.x; c < TP * c16; c += WARPS * 32) {
++            const int tk = c / c16, o = c - tk * c16; const bool v = tk < np;
++            const int xr = xrow[s0 + nb + (v ? tk : 0)];
++            q4mma_cp16(sx + (size_t) tk * XS + o * 16, Xq + (size_t) xr * K + o * 16, v);
++        }
++        for (int c = threadIdx.x; c < TP * nkc; c += WARPS * 32) {
++            const int tk = c / nkc, o = c - tk * nkc; const bool v = tk < np;
++            const int xr = xrow[s0 + nb + (v ? tk : 0)];
++            q4mma_cp16(sd + c, Xds + (size_t) xr * nkc + o, v);
++        }
++        asm volatile("cp.async.commit_group;\n");
++        uint4 w[4], hh[2], sg, sh; float dg = 0.f, dh = 0.f;
++        auto ld = [&](int rt_, int sb_i, uint4 (&w_)[4], uint4 (&h_)[2], uint4 & sg_, uint4 & sh_, float & dg_, float & dh_) {
++            const uint4 * q = qb + ((size_t) rt_ * nkc + sb_i * 4) * 32;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) w_[s] = __ldg(q + s * 32);
++            const uint4 * hp = hb + ((size_t) rt_ * nsb + sb_i) * 64;
++            h_[0] = __ldg(hp); h_[1] = __ldg(hp + 1);
++            const size_t hi = ((size_t) rt_ * nsb + sb_i) * 16;
++            sg_ = __ldg(sb_ + hi + g); sh_ = __ldg(sb_ + hi + g + 8);
++            dg_ = __half2float(db[hi + g]); dh_ = __half2float(db[hi + g + 8]);
++        };
++        if (nit > 0) ld(rt0, 0, w, hh, sg, sh, dg, dh);
++        asm volatile("cp.async.wait_group 0;\n");
++        __syncthreads();
++        float acc[NT][4];
++#pragma unroll
++        for (int n = 0; n < NT; ++n)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) acc[n][i] = 0.f;
++        int rt = rt0, sb = 0;
++        for (int it = 0; it < nit; ++it) {
++            int sbn = sb + 1, rtn = rt; if (sbn == nsb) { sbn = 0; rtn = rt + 1; }
++            if (it + 1 >= nit) { sbn = sb; rtn = rt; }
++            uint4 nw[4], nh[2], nsg, nsh; float ndg, ndh;
++            ld(rtn, sbn, nw, nh, nsg, nsh, ndg, ndh);
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                const uint32_t * wa = (const uint32_t *) &w[s];
++                const uint32_t * hw = (const uint32_t *) &hh[s >> 1] + (s & 1) * 2;
++                const int kc = sb * 4 + s;
++#pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    uint32_t a0, a1, a2, a3; q6mma_a(wa[2 * j], wa[2 * j + 1], hw[j], a0, a1, a2, a3);
++                    const int b32 = s * 2 + j;
++                    const int scg0 = q6mma_sc(sg, 2 * b32), scg1 = q6mma_sc(sg, 2 * b32 + 1);
++                    const int sch0 = q6mma_sc(sh, 2 * b32), sch1 = q6mma_sc(sh, 2 * b32 + 1);
++#pragma unroll
++                    for (int n = 0; n < NT; ++n) {
++                        if (n * 8 >= np) break;
++                        const uint4 xv = *(const uint4 *) (sx + (size_t) (n * 8 + g) * XS + kc * 64 + 16 * t);
++                        const float4 dc0 = sd[(n * 8 + 2 * t) * nkc + kc], dc1 = sd[(n * 8 + 2 * t + 1) * nkc + kc];
++                        const uint32_t b0 = j ? xv.z : xv.x, b1 = j ? xv.w : xv.y;
++                        const float da0 = j ? dc0.z : dc0.x, da1 = j ? dc1.z : dc1.x;
++                        const int p0 = __float_as_int(j ? dc0.w : dc0.y), p1 = __float_as_int(j ? dc1.w : dc1.y);
++                        const int x0a = (int) (int16_t) (p0 & 0xFFFF), x0b = p0 >> 16, x1a = (int) (int16_t) (p1 & 0xFFFF), x1b = p1 >> 16;
++                        int c[4] = {0, 0, 0, 0}, cc[4] = {0, 0, 0, 0};
++                        q6mma_mma16(c, a0, a1, b0); q6mma_mma16(cc, a2, a3, b1);
++                        acc[n][0] += dg * da0 * (float) (scg0 * (c[0] - 32 * x0a) + scg1 * (cc[0] - 32 * x0b));
++                        acc[n][1] += dg * da1 * (float) (scg0 * (c[1] - 32 * x1a) + scg1 * (cc[1] - 32 * x1b));
++                        acc[n][2] += dh * da0 * (float) (sch0 * (c[2] - 32 * x0a) + sch1 * (cc[2] - 32 * x0b));
++                        acc[n][3] += dh * da1 * (float) (sch0 * (c[3] - 32 * x1a) + sch1 * (cc[3] - 32 * x1b));
++                    }
++                }
++            }
++            if (sb == nsb - 1) {
++#pragma unroll
++                for (int n = 0; n < NT; ++n) {
++                    const int tc = nb + n * 8 + 2 * t; const int r0 = rt * 16 + g;
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const int tk = tc + (i & 1); const int r = r0 + (i >> 1) * 8;
++                        if (tk < ne && tk < nb + np) dst[(size_t) dsto[s0 + tk] + r] = acc[n][i];
++                        acc[n][i] = 0.f;
++                    }
++                }
++            }
++#pragma unroll
++            for (int s = 0; s < 4; ++s) w[s] = nw[s];
++            hh[0] = nh[0]; hh[1] = nh[1]; sg = nsg; sh = nsh; dg = ndg; dh = ndh;
++            rt = rtn; sb = sbn;
++        }
++    }
++}
++
++// decode (T = 1): one block per slot, token quantized in smem, WT row tiles x KS k-splits (mirrors q4mma_mv, no GLU)
++template <int WT, int KS>
++__global__ void __launch_bounds__(WT * KS * 32) q6mma_mv(
++        const uint8_t * __restrict__ W, size_t eb,
++        const float * __restrict__ X, const int32_t * __restrict__ ids, int ids_s1, int n_used, int s11, int s12, int d1, int d2,
++        float * __restrict__ dst, int N, int K) {
++    extern __shared__ __align__(16) uint8_t smraw6[];
++    float4 * sd = (float4 *) smraw6; int8_t * sx = (int8_t *) (sd + K / 64);
++    __shared__ float red[KS][WT][2][16];
++    const int s = blockIdx.y;
++    const int j_ = s / n_used, kk = s % n_used; const int e = ids ? ids[j_ * ids_s1 + kk] : 0;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int nkc = K / 64, nsb = K / 256;
++    // R16: first weight item issued before the x quantize
++    const int wt = warp % WT, ks = warp / WT;
++    const int rt = blockIdx.x * WT + wt;
++    const int sb0 = ks * nsb / KS, sb1 = (ks + 1) * nsb / KS;
++    const uint8_t * We = W + e * eb;
++    const uint4 * qb = (const uint4 *) We + (size_t) rt * nkc * 32 + lane;
++    const uint4 * hb = (const uint4 *) (We + q6mma_off_qh(N, K)) + (size_t) rt * nsb * 64 + lane * 2;
++    const uint4 * scb = (const uint4 *) (We + q6mma_off_sc(N, K)) + (size_t) rt * nsb * 16;
++    const half * dbp = (const half *) (We + q6mma_off_d(N, K)) + (size_t) rt * nsb * 16;
++    float ag = 0, ah = 0;
++    uint4 w[4], hh[2], sg, sh; float dg = 0.f, dh = 0.f;
++    auto ld = [&](int sbi, uint4 (&w_)[4], uint4 (&h_)[2], uint4 & sg_, uint4 & sh_, float & dg_, float & dh_) {
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) w_[ss] = __ldg(qb + (sbi * 4 + ss) * 32);
++        h_[0] = __ldg(hb + sbi * 64); h_[1] = __ldg(hb + sbi * 64 + 1);
++        sg_ = __ldg(scb + sbi * 16 + g); sh_ = __ldg(scb + sbi * 16 + g + 8);
++        dg_ = __half2float(dbp[sbi * 16 + g]); dh_ = __half2float(dbp[sbi * 16 + g + 8]);
++    };
++    if (sb0 < sb1) ld(sb0, w, hh, sg, sh, dg, dh);
++    const float * x = X + (size_t) j_ * s12 + (size_t) kk * s11;
++    // R18: batched x loads (up to 8 chunks per warp in flight), then the per-chunk quantize -> bit-identical
++    for (int kb = warp; kb < nkc; kb += 8 * WT * KS) {
++        float2 v[8];
++#pragma unroll
++        for (int u = 0; u < 8; ++u) { const int kc = kb + u * WT * KS; v[u] = kc < nkc ? *(const float2 *) (x + kc * 64 + 2 * lane) : make_float2(0.f, 0.f); }
++#pragma unroll
++        for (int u = 0; u < 8; ++u) { const int kc = kb + u * WT * KS; if (kc >= nkc) break;
++            q6mma_quant_chunk(v[u], lane, sx + kc * 64, (float *) &sd[kc]); }
++    }
++    __syncthreads();
++    for (int sb = sb0; sb < sb1; ++sb) {
++        uint4 nw[4], nh[2], nsg, nsh; float ndg, ndh;
++        ld(sb + 1 < sb1 ? sb + 1 : sb, nw, nh, nsg, nsh, ndg, ndh);
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) {
++            const int kc = sb * 4 + ss;
++            const uint4 xv = *(const uint4 *) &sx[kc * 64 + 16 * t];
++            const float4 dc = sd[kc];
++            const uint32_t * wa = (const uint32_t *) &w[ss];
++            const uint32_t * hw = (const uint32_t *) &hh[ss >> 1] + (ss & 1) * 2;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                uint32_t a0, a1, a2, a3; q6mma_a(wa[2 * j], wa[2 * j + 1], hw[j], a0, a1, a2, a3);
++                const int b32 = ss * 2 + j;
++                const uint32_t b0 = j ? xv.z : xv.x, b1 = j ? xv.w : xv.y;
++                const float da = j ? dc.z : dc.x; const int p = __float_as_int(j ? dc.w : dc.y);
++                const int xa = (int) (int16_t) (p & 0xFFFF), xb = p >> 16;
++                int c[4] = {0, 0, 0, 0}, cc[4] = {0, 0, 0, 0};
++                q6mma_mma16(c, a0, a1, b0); q6mma_mma16(cc, a2, a3, b1);
++                ag += dg * da * (float) (q6mma_sc(sg, 2 * b32) * (c[0] - 32 * xa) + q6mma_sc(sg, 2 * b32 + 1) * (cc[0] - 32 * xb));
++                ah += dh * da * (float) (q6mma_sc(sh, 2 * b32) * (c[2] - 32 * xa) + q6mma_sc(sh, 2 * b32 + 1) * (cc[2] - 32 * xb));
++            }
++        }
++#pragma unroll
++        for (int ss = 0; ss < 4; ++ss) w[ss] = nw[ss];
++        hh[0] = nh[0]; hh[1] = nh[1]; sg = nsg; sh = nsh; dg = ndg; dh = ndh;
++    }
++    if (KS > 1) {
++        if (t == 0) { red[ks][wt][0][g] = ag; red[ks][wt][1][g] = ah; }
++        __syncthreads();
++        if (ks != 0) return;
++        if (t == 0) {
++#pragma unroll
++            for (int q = 1; q < KS; ++q) { ag += red[q][wt][0][g]; ah += red[q][wt][1][g]; }
++        }
++    }
++    if (t == 0 && rt * 16 < N) {
++        float * o = dst + (size_t) j_ * d2 + (size_t) kk * d1 + rt * 16;
++        o[g] = ag; o[g + 8] = ah;
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 11bfa42a9..5453d90ce 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13768,6 +13768,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    if (getenv("ORIN_PERF")) { // Ornith-1.5-35B-A3B (qwen35moe) decode / verify shapes
++        for (int bs : {1, 2, 3, 4}) {
++            for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
++                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, bs, 2048));
++                test_cases.emplace_back(new test_mul_mat_id_fusion(t, GGML_TYPE_F32, 256, 8, false, 512, bs, 2048, 1));
++                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512));
++                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, bs, 2048, {1, 1}, {1, 1}));
++                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));
++                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4096, bs, 2048, {1, 1}, {1, 1}));
++                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 512, {1, 1}, {1, 1}));
++                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 512, bs, 2048, {1, 1}, {1, 1}));
++            }
++            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, bs, 2048, {1, 1}, {1, 1}));
++        }
++        for (int nb : {1, 2, 3}) {
++            for (int kv : {4096, 16384, 32768}) {
++                for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
++                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, t, t));
++                }
++            }
++        }
++        return test_cases;
++    }
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));

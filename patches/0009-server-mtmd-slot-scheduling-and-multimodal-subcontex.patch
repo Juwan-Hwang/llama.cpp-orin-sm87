@@ -1,0 +1,96 @@
+From 5421e2c630d7a669fb488112c9cccd661064e048 Mon Sep 17 00:00:00 2001
+From: Juwan-Hwang <180104975+Juwan-Hwang@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:56:59 +0800
+Subject: [PATCH] server, mtmd: slot scheduling and multimodal subcontext
+ changes
+
+---
+ tools/mtmd/mtmd-subcontext.cpp     | 22 ++++++++++++++++++++--
+ tools/server/server-slot-sched.cpp | 26 ++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index aea0c1b92..c8ef89db2 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -373,16 +373,34 @@ bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, st
+     return encode_batch(n_threads, &imgs, out_vec);
+ }
+ 
++// release the encoder compute buffers after each encode: on unified-memory
++// systems a held workspace competes with the KV cache as the context fills.
++// default on; GGML_MTMD_RELEASE_BUFS=0 restores the old keep-forever behavior
++static bool mtmd_release_bufs_enabled() {
++    static const bool enabled = []() {
++        const char * e = getenv("GGML_MTMD_RELEASE_BUFS");
++        return !(e && e[0] == '0' && e[1] == '\0');
++    }();
++    return enabled;
++}
++
+ bool mtmd_subcontext::encode_batch(int n_threads, const mtmd_image_f32_batch * imgs_c_ptr, std::vector<float> & out_batch_embd) {
+     mtmd_subctx_encode_params params;
+     params.imgs = imgs_c_ptr;
+     params.n_threads = n_threads;
+     params.out_embd = &out_batch_embd;
+ 
++    bool ok;
+     if (model.proj_type == PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE) {
+-        return mtmd_graph_nemotron_transcribe::encode_windows(this, model, &params);
++        ok = mtmd_graph_nemotron_transcribe::encode_windows(this, model, &params);
++    } else {
++        ok = encode(&params);
++    }
++
++    if (mtmd_release_bufs_enabled()) {
++        ggml_backend_sched_release_buffers(backends.sched.get());
+     }
+-    return encode(&params);
++    return ok;
+ }
+ 
+ // persisted state slots of the gen-audio decoders and the streaming audio encoders
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 9f9779348..38c941dfb 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -5,6 +5,8 @@
+ #include "log.h"
+ 
+ #include <algorithm>
++#include <fstream>
++#include <string>
+ 
+ //
+ // server_prompt
+@@ -100,6 +102,30 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+ 
+     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+ 
++#if defined(__linux__)
++    // never let a prompt-cache write push the system toward OOM: skip the entry
++    // when the new state would consume too much of the currently available memory.
++    // large-context states can be GiB-sized; on memory-constrained systems caching
++    // them kills the server (operator new triggers the OOM killer before bad_alloc).
++    {
++        std::ifstream meminfo("/proc/meminfo");
++        std::string key, unit;
++        size_t val = 0;
++        while (meminfo >> key >> val >> unit) {
++            if (key == "MemAvailable:") {
++                break;
++            }
++        }
++        const size_t avail  = val*1024ull; // kB -> B
++        const size_t safety = 512ull*1024*1024;
++        if (avail > 0 && state_size_new + safety > avail) {
++            SRV_WRN(" - prompt state size %.3f MiB exceeds available memory budget (MemAvailable %.3f MiB, safety %.3f MiB), skipping\n",
++                    state_size_new / (1024.0 * 1024.0), avail / (1024.0 * 1024.0), safety / (1024.0 * 1024.0));
++            return nullptr;
++        }
++    }
++#endif
++
+     // skip over-limit entries to avoid disturbing the cache
+     if (limit_size > 0 && state_size_new > limit_size) {
+         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
